@@ -152,6 +152,7 @@ function syncStream() {
 // ten minutes ago even when no bar of the session has been published yet.
 function wallNow(tz) { try { return Date.parse(new Date().toLocaleString('en-US', { timeZone: tz || 'America/New_York' }) + ' UTC') / 1000; } catch { return Date.now() / 1000; } }
 const span = (s) => (s < 90 ? `${Math.max(0, Math.round(s))} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`);
+const clock = (m) => `${((Math.floor(m / 60) + 11) % 12) + 1}:${String(m % 60).padStart(2, '0')} ${m < 720 ? 'am' : 'pm'}`;
 function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz)) {
   const n = b.t.length, intr = isIntraday(b.tf), lag = b.meta.asof ? nowUtc - b.meta.asof : NaN, barAge = nowWall - b.t[n - 1];
   const parts = [b.symbol];
@@ -161,7 +162,9 @@ function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz))
   if (b.live && b.live.kind === 'ext') {
     // a stock outside regular hours: the newest value is a real extended-hours print or an estimate
     const lv = b.live, d = new Date(nowWall * 1000), mins = d.getUTCHours() * 60 + d.getUTCMinutes(), wk = d.getUTCDay() % 6 !== 0;
-    const phase = !wk ? 'weekend' : mins >= 240 && mins < 570 ? 'pre-market' : mins >= 960 && mins < 1200 ? 'after hours' : 'overnight';
+    // a holiday has no session at all; after a 13:00 close, prints run to 17:00
+    const close = b.meta.early || 960, extEnd = b.meta.early ? 1020 : 1200;
+    const phase = b.meta.holiday ? 'holiday' : !wk ? 'weekend' : mins >= 240 && mins < 570 ? 'pre-market' : mins >= close && mins < extEnd ? 'after hours' : 'overnight';
     const chg = lv.base ? ` ${fmtPrice(lv.price)} (${fmtPct((lv.price / lv.base - 1) * 100)} vs close)` : '';
     if (lv.isEst) { parts.push(`${phase} estimate via ${lv.src.split(':')[1]} perp (${lvAge(lv)})${chg}`); parts.push(`last exchange print ${span(lv.anchorAge)} ago`); }
     else { parts.push(`${phase} · last print ${span(lv.anchorAge)} ago${chg}`); }
@@ -175,7 +178,8 @@ function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz))
     return { text: parts.join(' · '), late: false, live: true };
   }
   if (f && f.kind === 'native' && stream.connected) parts.push('streaming');
-  if (!b.meta.open) parts.push('market closed');
+  if (!b.meta.open) parts.push(b.meta.holiday ? `market closed (${b.meta.holiday})` : 'market closed');
+  else if (b.meta.early) parts.push(`closes early today, ${clock(b.meta.early)} ET`);
   if (b.meta.snapshot) parts.push(`shared snapshot ${span(Math.max(0, nowUtc - b.meta.snapshot))} old`);
   parts.push(intr ? `latest bar ${fmtStamp(b.t[n - 1], true).replace(/^(\w+ \d+), \d+ /, '$1 ')} (${span(barAge)} ago)` : `latest bar ${fmtStamp(b.t[n - 1], false)}`);
   if (b.meta.open && lag > 120) parts.push(`feed runs ${span(lag)} behind`);

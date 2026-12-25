@@ -75,6 +75,34 @@ check("futures: delayed bars still collected just after the close", so("NQ=F", f
 check("currencies: open Sunday 17:00 through Friday 17:00", so("EURUSD=X", sun_1700) and so("EURUSD=X", tue_1730) and not so("EURUSD=X", sat) and not so("EURUSD=X", fri_1730))
 check("stocks: regular hours only", so("SPY", tue_1000) and not so("SPY", tue_0300) and not so("SPY", sun_1810) and not so("SPY", tue_1730))
 check("crypto: always", so("BTC-USD", sat))
+# ── the US calendar: holidays and 13:00 closes (rules checked against ten years of SPY on 2026-12-24) ──
+from datetime import date
+hol = lambda y: {d.isoformat(): n for d, n in server.us_holidays(y).items()}
+check("calendar: 2026's ten holidays, Independence Day kept on Friday July 3", hol(2026) == {
+    "2026-01-01": "New Year's Day", "2026-01-19": "Martin Luther King Jr. Day", "2026-02-16": "Presidents' Day", "2026-04-03": "Good Friday", "2026-05-25": "Memorial Day",
+    "2026-06-19": "Juneteenth", "2026-07-03": "Independence Day", "2026-09-07": "Labor Day", "2026-11-26": "Thanksgiving", "2026-12-25": "Christmas"}, hol(2026))
+check("calendar: a Saturday New Year's Day is not made up (2022); a Sunday one is kept on Monday (2023); Christmas on Saturday is kept on Friday (2021)",
+      "2022-01-17" in hol(2022) and not any(k.startswith("2022-01-0") or k == "2021-12-31" for k in {**hol(2021), **hol(2022)}) and hol(2023).get("2023-01-02") == "New Year's Day" and hol(2021).get("2021-12-24") == "Christmas")
+check("calendar: Juneteenth from 2022 only; the two days of mourning", "2021-06-18" not in hol(2021) and hol(2022).get("2022-06-20") == "Juneteenth" and hol(2018).get("2018-12-05") == "Day of mourning" and hol(2025).get("2025-01-09") == "Day of mourning")
+check("calendar: Good Friday follows Easter", [d for y in (2019, 2024, 2025, 2027) for d, n in hol(y).items() if n == "Good Friday"] == ["2019-04-19", "2024-03-29", "2025-04-18", "2027-03-26"])
+ec = server.us_early_close
+check("calendar: 13:00 closes are the day after Thanksgiving, July 3 and December 24 when they trade",
+      ec(date(2026, 11, 27)) and ec(date(2026, 12, 24)) and ec(date(2025, 7, 3)) and ec(date(2024, 12, 24)) and not ec(date(2026, 7, 3)) and not ec(date(2026, 7, 2)) and not ec(date(2021, 12, 24)) and not ec(date(2027, 7, 3)) and not ec(date(2026, 12, 23))
+      and server.us_close_min(date(2026, 12, 24)) == 780 and server.us_close_min(date(2026, 12, 23)) == 960 and server.day_close_sec(int(datetime(2026, 12, 24, tzinfo=ZoneInfo("UTC")).timestamp())) == 13 * 3600)
+check("stocks: shut all day on a holiday; a short day ends at 13:00",
+      not so("SPY", at(2026, 12, 25, 10, 0)) and not so("SPY", at(2026, 11, 26, 10, 0)) and so("SPY", at(2026, 12, 24, 12, 59), lag=0) and not so("SPY", at(2026, 12, 24, 13, 1), lag=0) and so("SPY", at(2026, 12, 24, 13, 10)) and not so("SPY", at(2026, 12, 24, 15, 0)) and so("SPY", at(2026, 12, 23, 15, 0)))
+eh = server.extended_hours
+check("stocks: extended-hours prints on trading days only, to 17:00 after a 13:00 close", eh(at(2026, 12, 23, 19, 0)) and eh(at(2026, 12, 24, 16, 0)) and not eh(at(2026, 12, 24, 18, 0)) and not eh(at(2026, 12, 25, 10, 0)) and not eh(at(2026, 12, 26, 10, 0)))
+check("futures: shut from the evening before through 18:00 on Christmas, New Year's Day and Good Friday",
+      so("NQ=F", at(2026, 12, 24, 10, 0)) and not so("NQ=F", at(2026, 12, 24, 13, 20), lag=0) and so("NQ=F", at(2026, 12, 24, 13, 20)) and not so("NQ=F", at(2026, 12, 24, 19, 0)) and not so("NQ=F", at(2026, 12, 25, 10, 0)) and not so("NQ=F", at(2026, 12, 25, 19, 0))
+      and so("NQ=F", at(2026, 12, 27, 18, 5)) and not so("ES=F", at(2025, 12, 31, 19, 0)) and not so("ES=F", at(2026, 1, 1, 12, 0)) and so("ES=F", at(2026, 1, 1, 18, 5)) and not so("CL=F", at(2026, 4, 2, 20, 0)) and not so("CL=F", at(2026, 4, 3, 9, 0)) and so("CL=F", at(2026, 4, 2, 12, 0)))
+check("futures: on the other holidays trading halts early until the evening (13:00 for index futures, 14:30 for the rest)",
+      so("NQ=F", at(2026, 9, 6, 19, 0)) and so("NQ=F", at(2026, 9, 7, 12, 0)) and not so("NQ=F", at(2026, 9, 7, 13, 30), lag=0) and so("CL=F", at(2026, 9, 7, 13, 30), lag=0) and not so("CL=F", at(2026, 9, 7, 15, 0), lag=0)
+      and so("NQ=F", at(2026, 9, 7, 18, 5)) and so("NQ=F", at(2026, 11, 26, 10, 0)) and not so("NQ=F", at(2026, 11, 26, 14, 0)) and so("NQ=F", at(2026, 11, 26, 19, 0)) and not so("NQ=F", at(2026, 11, 27, 14, 0)) and so("ES=F", at(2025, 1, 9, 14, 0)))
+md = server.market_day
+check("market day: the holiday's name or the early close, for US stocks and futures only",
+      md("SPY", at(2026, 12, 25, 10, 0)) == {"holiday": "Christmas"} and md("SPY", at(2026, 12, 24, 10, 0)) == {"early": 780} and md("NQ=F", at(2026, 12, 24, 10, 0)) == {"early": 795} and md("CL=F", at(2026, 9, 7, 10, 0)) == {"early": 870}
+      and md("NQ=F", at(2026, 12, 25, 10, 0)) == {"holiday": "Christmas"} and md("SPY", at(2026, 12, 23, 10, 0)) == {} and md("BTC-USD", at(2026, 12, 25, 10, 0)) == {} and md("7203.T", at(2026, 12, 25, 10, 0)) == {} and md("EURUSD=X", at(2026, 12, 25, 10, 0)) == {})
 check("responses are stamped open/closed without touching the cache", "open" in server._trim(bd, 0)["meta"] and "open" not in bd["meta"])
 # ── live fill: project the minutes the delayed feed has not published yet from a live market ──
 # 5-minute bars to 10:00 ET (exchange data), proxy 1-minute candles to 10:12. 2026-11-17 is a Tuesday.
@@ -174,6 +202,8 @@ ets = lambda *a: datetime(*a, tzinfo=ET).timestamp()  # New York wall clock -> U
 mon10 = ets(2026, 11, 16, 10, 0); fri16 = ets(2026, 11, 13, 16, 0)
 check("last close: Friday's from Monday morning and across the weekend", snap.last_close(mon10) == fri16 and snap.last_close(ets(2026, 11, 14, 12, 0)) == fri16 and snap.last_close(ets(2026, 11, 15, 23, 0)) == fri16)
 check("last close: today's from 16:00 on, yesterday's before", snap.last_close(ets(2026, 11, 16, 16, 0)) == ets(2026, 11, 16, 16, 0) and snap.last_close(ets(2026, 11, 17, 3, 0)) == ets(2026, 11, 16, 16, 0))
+check("last close: a holiday has none, and a short day's is 13:00", snap.last_close(ets(2026, 12, 25, 12, 0)) == ets(2026, 12, 24, 13, 0) and snap.last_close(ets(2026, 12, 24, 12, 0)) == ets(2026, 12, 23, 16, 0) and snap.last_close(ets(2026, 11, 27, 9, 0)) == ets(2026, 11, 25, 16, 0))
+check("stock session: not on a holiday, and over soon after 13:00 on a short day", not snap.stock_session(ets(2026, 12, 25, 10, 0)) and snap.stock_session(ets(2026, 12, 24, 12, 0)) and not snap.stock_session(ets(2026, 12, 24, 15, 0)) and snap.stock_session(ets(2026, 12, 23, 15, 0)))
 check("last close holds across a daylight-saving change", snap.last_close(ets(2026, 11, 2, 9, 0)) == ets(2026, 10, 30, 16, 0))
 check("stock session: 09:30 until the bars settle after the close, weekdays only", snap.stock_session(mon10) and not snap.stock_session(ets(2026, 11, 16, 9, 29)) and snap.stock_session(ets(2026, 11, 16, 16, 29)) and not snap.stock_session(ets(2026, 11, 16, 16, 30)) and not snap.stock_session(ets(2026, 11, 14, 11, 0)))
 inf = float("inf")
@@ -202,7 +232,9 @@ check("pack row: dollar volume of the 20 bars before the newest", row["dv"] == i
 check("pack row: a one-bar series does not divide by zero", snap.pack_row({"t": [86400], "c": [5.0], "v": [9], "meta": {"type": "ETF"}})["dv"] == 0)
 check("pack row: crypto volume is already dollars; indexes, futures and currencies have no dollar figure", snap.pack_row({**pd_, "meta": {"type": "CRYPTOCURRENCY"}})["dv"] == int(sum(pd_["v"][nn - 21:nn - 1]) / 20 + 0.5) and all(snap.pack_row({**pd_, "meta": {"type": k}})["dv"] == 0 for k in ("INDEX", "FUTURE", "CURRENCY", "")) and snap.pack_row({k: pd_[k] for k in "tcv"})["dv"] == 0)
 thu = ets(2026, 11, 26, 16, 7); wed16 = ets(2026, 11, 25, 16, 0)
-check("due on a holiday afternoon: by the calendar the close was today, but the last session was yesterday's", snap.due_score(wed16 + 3600, "1d", thu, False) >= 1 and snap.due_score(wed16 + 3600, "1d", thu, False, wed16) == 0 and snap.due_score(wed16 + 600, "1d", thu, False, wed16) >= 1)
+check("due on a holiday afternoon: the calendar knows the last session was yesterday's; a closure it does not know is given",
+      snap.due_score(wed16 + 3600, "1d", thu, False) == 0 and snap.due_score(wed16 + 600, "1d", thu, False) >= 1 and snap.due_score(wed16 + 3600, "1d", thu, False, wed16) == 0
+      and snap.due_score(wed16 - 86400 + 3600, "1d", thu, False, wed16 - 86400) == 0 and snap.due_score(wed16 - 86400 + 3600, "1d", thu, False) >= 1)
 check("plan passes the last session's close through", snap.plan_refresh({"A|1d": wed16 + 3600, "A|1h": wed16 + 3600}, keys[:2], thu, 99, False, wed16)[0] == [])
 # joining a month of fresh daily bars onto the carried history
 def dser(days, closes, adj=None, fetched=0):

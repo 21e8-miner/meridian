@@ -11,6 +11,8 @@ const HL = 'https://api.hyperliquid.xyz/info';
 export const SEC = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '1d': 86400 };
 const STOCK_TYPES = ['EQUITY', 'ETF'];
 const MAX_PROXY_MINUTES = 15000;
+import { usHoliday, usEarlyClose, usCloseMin, dayCloseSec, futuresHalt } from './calendar.js';
+
 const LAG_MIN = 20;
 
 export function round(x) { const a = Math.abs(x); return Number(x.toFixed(a >= 100 ? 3 : a >= 1 ? 4 : 8)); }
@@ -58,9 +60,13 @@ export function sessionOpen(symbol, utc = Date.now() / 1000, lag = LAG_MIN) {
   }
   const d = new Date((Math.floor(utc) + tzOffset('America/New_York', utc)) * 1000);
   const wd = (d.getUTCDay() + 6) % 7, mins = d.getUTCHours() * 60 + d.getUTCMinutes(); // Monday = 0
+  const day = Math.floor(d.getTime() / 86400000); // the New York date, as calendar.js counts days
   if (symbol.endsWith('=F')) {
     if (wd === 5) return false;
-    if (wd === 6) return mins >= 18 * 60;
+    if (wd === 6) return mins >= 18 * 60 && futuresHalt(symbol, day + 1) !== 0;
+    const halt = futuresHalt(symbol, day);
+    if (halt !== null && (halt ? halt + lag : 0) <= mins && mins < 18 * 60) return false; // a holiday: shut, or halted early, until the evening
+    if (mins >= 18 * 60 && futuresHalt(symbol, day + 1) === 0) return false; // no evening session into a day the exchange is shut
     if (wd === 4) return mins < 17 * 60 + lag;
     return !(17 * 60 + lag <= mins && mins < 18 * 60);
   }
@@ -70,8 +76,17 @@ export function sessionOpen(symbol, utc = Date.now() / 1000, lag = LAG_MIN) {
     if (wd === 4) return mins < 17 * 60 + lag;
     return true;
   }
-  if (wd >= 5) return false;
-  return (lag ? 9 * 60 + 25 : 9 * 60 + 30) <= mins && mins <= 16 * 60 + lag;
+  if (wd >= 5 || usHoliday(day)) return false;
+  return (lag ? 9 * 60 + 25 : 9 * 60 + 30) <= mins && mins <= usCloseMin(day) + lag;
+}
+// What the US calendar says about today for this instrument (server.py: market_day):
+// { holiday: name } when its market is shut for one, { early: closing minute } on a short day, else {}.
+export function marketDay(symbol, utc = Date.now() / 1000) {
+  if (isCrypto(symbol) || hlCoin(symbol) || worldSession(symbol) || symbol.endsWith('=X')) return {};
+  const day = Math.floor((Math.floor(utc) + tzOffset('America/New_York', utc)) / 86400);
+  if (symbol.endsWith('=F')) { const halt = futuresHalt(symbol, day); return halt === null ? {} : halt === 0 ? { holiday: usHoliday(day) } : { early: halt }; }
+  const name = usHoliday(day);
+  return name ? { holiday: name } : usEarlyClose(day) ? { early: 13 * 60 } : {};
 }
 
 // ── the live fill (server.py: live_anchor, anchor_from_1m, _merge_minutes, splice_live, stock_minutes, splice_ext) ──
@@ -171,7 +186,7 @@ export function spliceExt(data, ext, proxy, tf, coin, now) {
   const T = data.t;
   if (!T.length) return data;
   const k = T.length - 1, daily = tf === '1d', wall = wallFn(data.meta.tz);
-  const rthEnd = daily ? T[k] + 16 * 3600 : T[k] + SEC[tf];
+  const rthEnd = daily ? T[k] + dayCloseSec(T[k]) : T[k] + SEC[tf];
   const rows = [];
   for (let i = 0; i < ext.t.length; i++) if (ext.t[i] >= rthEnd) rows.push([ext.t[i], ext.o[i], ext.h[i], ext.l[i], ext.c[i], ext.v[i]]);
   const pw = proxy.map(([u, o, h, l, c]) => [wall(u), o, h, l, c]);
@@ -420,7 +435,7 @@ async function addLive(data, ix) {
       let ext = EMPTY, proxy = [];
       if (!coin && !(ix.by.get(symbol) || { tfs: [] }).tfs.includes('x1m')) return data; // no extended prints kept and nothing to project from
       try { ext = await loadFile('x1m', symbol); } catch { /* none in the snapshot */ }
-      const start = toUtc(data.t[data.t.length - 1] + (tf === '1d' ? 16 * 3600 : SEC[tf])) - 300;
+      const start = toUtc(data.t[data.t.length - 1] + (tf === '1d' ? dayCloseSec(data.t[data.t.length - 1]) : SEC[tf])) - 300;
       if (coin && now - start <= MAX_PROXY_MINUTES * 60) { try { proxy = await proxyMinutes(coin, start); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
       return spliceExt(data, ext, proxy, tf, coin, now);
     }
@@ -448,7 +463,7 @@ export async function bars(symbol, tf, live = true) {
   const fetched = data.fetched || ix.generated; // when this series was read from the exchange feed
   if (src !== tf) data = regroup(data, tf);
   const out = live ? await addLive(data, ix) : data;
-  return { ...out, meta: { ...out.meta, open: sessionOpen(symbol, now), snapshot: fetched } };
+  return { ...out, meta: { ...out.meta, open: sessionOpen(symbol, now), ...marketDay(symbol, now), snapshot: fetched } };
 }
 
 // Which stored timeframes a symbol has here (null = any: a live market).

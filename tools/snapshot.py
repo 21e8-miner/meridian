@@ -138,22 +138,26 @@ def safe(symbol: str) -> str:
 
 # ───────────────────────── when is an extended series due? (pure) ─────────────────────────
 def stock_session(now: float) -> bool:
-    """Regular US stock hours, plus the settling time after the close."""
+    """Regular US stock hours by the calendar (holidays shut, 13:00 on a short day), plus the
+    settling time after the close."""
     d = datetime.fromtimestamp(now, server.ET)
     mins = d.hour * 60 + d.minute
-    return d.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60 + SETTLE // 60
+    return d.weekday() < 5 and not server.us_holiday(d.date()) and 9 * 60 + 30 <= mins < server.us_close_min(d.date()) + SETTLE // 60
 
 
 def last_close(now: float) -> float:
-    """The most recent weekday 16:00 New York time at or before `now`, as UTC seconds."""
+    """The most recent close of a US stock session at or before `now` (16:00 New York time, 13:00
+    on a short day; weekends and holidays have none), as UTC seconds."""
     d = datetime.fromtimestamp(now, server.ET)
-    c = d.replace(hour=16, minute=0, second=0, microsecond=0)
-    if c > d:
-        c -= timedelta(days=1)
-    while c.weekday() >= 5:
-        c -= timedelta(days=1)
-    # rebuild from the calendar date so a daylight-saving change in between cannot shift the hour
-    return datetime(c.year, c.month, c.day, 16, 0, tzinfo=server.ET).timestamp()
+    day = d.date()
+    while True:
+        if day.weekday() < 5 and not server.us_holiday(day):
+            m = server.us_close_min(day)
+            # built from the calendar date so a daylight-saving change in between cannot shift the hour
+            c = datetime(day.year, day.month, day.day, m // 60, m % 60, tzinfo=server.ET)
+            if c <= d:
+                return c.timestamp()
+        day -= timedelta(days=1)
 
 
 def due_score(stamp: float | None, tf: str, now: float, trading: bool, closed: float | None = None, targets: dict | None = None) -> float:
@@ -804,7 +808,8 @@ def main():
         if day != int(server._wall_fn("America/New_York")(now)) // 86400:
             trading = False
             d = time.gmtime(day * 86400)
-            closed = min(closed, datetime(d.tm_year, d.tm_mon, d.tm_mday, 16, 0, tzinfo=server.ET).timestamp())
+            m = server.us_close_min(date(d.tm_year, d.tm_mon, d.tm_mday))
+            closed = min(closed, datetime(d.tm_year, d.tm_mon, d.tm_mday, m // 60, m % 60, tzinfo=server.ET).timestamp())
     due2, rest2 = plan_refresh(prev, keys2, now, b.budget, trading, closed)
     due3, rest3 = plan_refresh(prev, keys3, now, broad_budget, trading, closed, BROAD_TARGET)
     duec, restc = plan_refresh(prev, keysc, now, int(scale * CRYPTO_BUDGET), True, closed)  # crypto never closes

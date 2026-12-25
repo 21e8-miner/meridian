@@ -25,7 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from functools import lru_cache
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
@@ -153,6 +154,120 @@ def world_session(symbol: str):
     return WORLD_SESSIONS.get(key) if key else None
 
 
+# ── the US market calendar ──
+# The New York Stock Exchange's holidays and 13:00 closes, by rule. Checked on 2026-12-24 against ten
+# years of SPY: the rule names every weekday without a daily bar (95 of 95, the two days of
+# mourning included as listed) and every short session in two years of hourly bars (7 of 7).
+# web/js/calendar.js has the same rules (tests/parity.mjs compares the two).
+US_SPECIAL = {date(2018, 12, 5): "Day of mourning", date(2025, 1, 9): "Day of mourning"}
+
+
+def _easter(y: int) -> date:
+    a, (b, c) = y % 19, divmod(y, 100)
+    (d, e), f = divmod(b, 4), (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    el = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * el) // 451
+    mo, dy = divmod(h + el - 7 * m + 114, 31)
+    return date(y, mo, dy + 1)
+
+
+def _nth(y: int, m: int, wd: int, n: int) -> date:
+    """The n-th given weekday (Monday = 0) of a month; n = -1 for the last."""
+    if n < 0:
+        d = (date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)) - timedelta(days=1)
+        return d - timedelta(days=(d.weekday() - wd) % 7)
+    d = date(y, m, 1)
+    return d + timedelta(days=(wd - d.weekday()) % 7 + 7 * (n - 1))
+
+
+def _observed(d: date) -> date:
+    """A holiday on a Saturday is kept the Friday before, one on a Sunday the Monday after."""
+    return d - timedelta(days=1) if d.weekday() == 5 else d + timedelta(days=1) if d.weekday() == 6 else d
+
+
+@lru_cache(maxsize=None)
+def us_holidays(y: int) -> dict:
+    """{date: name} of the days the US stock market is shut in year y."""
+    h = {}
+    if date(y, 1, 1).weekday() != 5:  # a Saturday New Year's Day is not made up
+        h[_observed(date(y, 1, 1))] = "New Year's Day"
+    h[_nth(y, 1, 0, 3)] = "Martin Luther King Jr. Day"
+    h[_nth(y, 2, 0, 3)] = "Presidents' Day"
+    h[_easter(y) - timedelta(days=2)] = "Good Friday"
+    h[_nth(y, 5, 0, -1)] = "Memorial Day"
+    if y >= 2022:
+        h[_observed(date(y, 6, 19))] = "Juneteenth"
+    h[_observed(date(y, 7, 4))] = "Independence Day"
+    h[_nth(y, 9, 0, 1)] = "Labor Day"
+    h[_nth(y, 11, 3, 4)] = "Thanksgiving"
+    h[_observed(date(y, 12, 25))] = "Christmas"
+    h.update({d: n for d, n in US_SPECIAL.items() if d.year == y})
+    return h
+
+
+def us_holiday(d: date):
+    """The holiday's name if the US stock market is shut that day, else None."""
+    return us_holidays(d.year).get(d)
+
+
+def us_early_close(d: date) -> bool:
+    """Does the US stock market close at 13:00 that day? The day after Thanksgiving, and July 3 and
+    December 24 when they are trading days."""
+    if d.weekday() >= 5 or us_holiday(d):
+        return False
+    return d == _nth(d.year, 11, 3, 4) + timedelta(days=1) or (d.month, d.day) in ((7, 3), (12, 24))
+
+
+def us_close_min(d: date) -> int:
+    """The regular session's closing minute of the day in New York."""
+    return 13 * 60 if us_early_close(d) else 16 * 60
+
+
+def day_close_sec(t: int) -> int:
+    """Seconds from a daily bar's time (midnight of its day, as wall-clock seconds) to that
+    session's close: 16:00, or 13:00 on a short day."""
+    return us_close_min(date.fromordinal(719163 + int(t) // 86400)) * 60
+
+
+# Futures on those days, as CME's Globex keeps them (checked against 2025's hourly bars, the last
+# year the provider published holiday sessions): shut from the evening before through 18:00 on
+# Christmas, New Year's Day and Good Friday; on the other holidays trading halts early (13:00 for
+# stock-index futures, 14:30 for the rest) until 18:00; on a 13:00 stock-market close, at 13:15
+# and 13:45. Grains keep different holiday hours and have no live estimate; they are not modelled.
+FUTURES_FULL_HOLIDAYS = ("Christmas", "New Year's Day", "Good Friday")
+INDEX_FUTURES = ("ES", "NQ", "YM", "RTY", "MES", "MNQ", "MYM", "M2K", "NKD")
+
+
+def futures_halt(symbol: str, d: date):
+    """The minute of New York day d from which a holiday shuts this future until 18:00, else None."""
+    name = us_holiday(d)
+    index = symbol[:-2].upper() in INDEX_FUTURES
+    if name in FUTURES_FULL_HOLIDAYS:
+        return 0
+    if name and d not in US_SPECIAL:
+        return 13 * 60 if index else 14 * 60 + 30
+    if us_early_close(d):
+        return 13 * 60 + 15 if index else 13 * 60 + 45
+    return None
+
+
+def market_day(symbol: str, now: datetime | None = None) -> dict:
+    """What the US calendar says about today for this instrument: {"holiday": name} when its market
+    is shut for one, {"early": minute it closes} on a short day, else {}."""
+    now = now or datetime.now(ET)
+    if _is_crypto(symbol) or hl_coin(symbol) or world_session(symbol) or symbol.endswith("=X"):
+        return {}
+    d = now.date()
+    if symbol.endswith("=F"):
+        halt = futures_halt(symbol, d)
+        return {} if halt is None else {"holiday": us_holiday(d)} if halt == 0 else {"early": halt}
+    name = us_holiday(d)
+    return {"holiday": name} if name else {"early": 13 * 60} if us_early_close(d) else {}
+
+
 def session_open(symbol: str, now: datetime | None = None, lag: int = LAG_MIN) -> bool:
     """Is this instrument's market trading (or, with lag, its delayed data still arriving)?"""
     if _is_crypto(symbol) or hl_coin(symbol):
@@ -168,7 +283,12 @@ def session_open(symbol: str, now: datetime | None = None, lag: int = LAG_MIN) -
         if wd == 5:
             return False
         if wd == 6:
-            return mins >= 18 * 60
+            return mins >= 18 * 60 and futures_halt(symbol, now.date() + timedelta(days=1)) != 0
+        halt = futures_halt(symbol, now.date())
+        if halt is not None and (halt + lag if halt else 0) <= mins < 18 * 60:
+            return False  # a holiday: shut, or halted early, until the evening
+        if mins >= 18 * 60 and futures_halt(symbol, now.date() + timedelta(days=1)) == 0:
+            return False  # no evening session into a day the exchange is shut
         if wd == 4:
             return mins < 17 * 60 + lag
         return not (17 * 60 + lag <= mins < 18 * 60)
@@ -180,15 +300,19 @@ def session_open(symbol: str, now: datetime | None = None, lag: int = LAG_MIN) -
         if wd == 4:
             return mins < 17 * 60 + lag
         return True
-    if wd >= 5:
+    if wd >= 5 or us_holiday(now.date()):
         return False
-    return (9 * 60 + 25 if lag else 9 * 60 + 30) <= mins <= 16 * 60 + lag
+    return (9 * 60 + 25 if lag else 9 * 60 + 30) <= mins <= us_close_min(now.date()) + lag
 
 
 def extended_hours(now: datetime | None = None) -> bool:
-    """US stocks print outside the regular session on weekdays from 04:00 to 20:00 ET."""
+    """US stocks print outside the regular session on trading days from 04:00 to 20:00 ET (to 17:00
+    after a 13:00 close)."""
     now = now or datetime.now(ET)
-    return now.weekday() < 5 and 4 * 60 <= now.hour * 60 + now.minute < 20 * 60
+    d = now.date()
+    if now.weekday() >= 5 or us_holiday(d):
+        return False
+    return 4 * 60 <= now.hour * 60 + now.minute < (17 * 60 if us_early_close(d) else 20 * 60)
 
 
 def _ttl(symbol: str, tf: str) -> float:
@@ -634,7 +758,7 @@ def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, no
         return data
     k, daily = len(T) - 1, tf == "1d"
     wall = _wall_fn(data["meta"].get("tz"))
-    rth_end = T[k] + 16 * 3600 if daily else T[k] + INTERVAL_SEC[tf]
+    rth_end = T[k] + day_close_sec(T[k]) if daily else T[k] + INTERVAL_SEC[tf]
     rows = [r for r in zip(ext["t"], ext["o"], ext["h"], ext["l"], ext["c"], ext["v"]) if r[0] >= rth_end]
     pw = [(wall(u), o, h, l, c) for (u, o, h, l, c) in proxy]
     mins, last_real = stock_minutes(rth_end, data["c"][k], rows, pw, wall(now))
@@ -704,7 +828,7 @@ def _add_live(data: dict) -> dict:
             ext = get_bars(symbol, "x1m")
             coin, proxy = STOCK_PROXY.get(symbol), []
             if coin:
-                start = to_utc(data["t"][-1] + (16 * 3600 if tf == "1d" else INTERVAL_SEC[tf])) - 300
+                start = to_utc(data["t"][-1] + (day_close_sec(data["t"][-1]) if tf == "1d" else INTERVAL_SEC[tf])) - 300
                 if now - start <= MAX_PROXY_MINUTES * 60:
                     try:
                         proxy = proxy_minutes(coin, start)
@@ -875,7 +999,7 @@ def _trim(data: dict, limit: int, live: bool = True) -> dict:
     # stamped with whether the market is open right now
     out = dict(add_live(data) if live else data)
     data = out
-    out["meta"] = {**data.get("meta", {}), "open": session_open(data["symbol"])}
+    out["meta"] = {**data.get("meta", {}), "open": session_open(data["symbol"]), **market_day(data["symbol"])}
     if limit <= 0 or len(data["t"]) <= limit:
         return out
     out = dict(out)

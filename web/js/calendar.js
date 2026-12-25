@@ -1,0 +1,71 @@
+// The US market calendar: the New York Stock Exchange's holidays and 13:00 closes, by rule, and what
+// CME's futures do on those days. The same rules as server.py (us_holidays, us_early_close,
+// futures_halt), where they are checked against history; tests/parity.mjs compares the two.
+// A day is a count of days from 1970-01-01, so Math.floor(wallClockSeconds / 86400) is one.
+
+export const dayOf = (y, m, d) => Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+export const weekday = (n) => (((n + 3) % 7) + 7) % 7; // Monday = 0; 1970-01-01 was a Thursday
+const ymd = (n) => { const x = new Date(n * 86400000); return [x.getUTCFullYear(), x.getUTCMonth() + 1, x.getUTCDate()]; };
+
+const SPECIAL = new Map([[dayOf(2018, 12, 5), 'Day of mourning'], [dayOf(2025, 1, 9), 'Day of mourning']]);
+
+function easter(y) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451), x = h + l - 7 * m + 114;
+  return dayOf(y, Math.floor(x / 31), (x % 31) + 1);
+}
+// The n-th given weekday (Monday = 0) of a month; n = -1 for the last.
+function nth(y, m, wd, n) {
+  if (n < 0) { const d = dayOf(y, m + 1, 1) - 1; return d - ((weekday(d) - wd + 7) % 7); }
+  const d = dayOf(y, m, 1);
+  return d + ((wd - weekday(d) + 7) % 7) + 7 * (n - 1);
+}
+// A holiday on a Saturday is kept the Friday before, one on a Sunday the Monday after.
+const observed = (d) => (weekday(d) === 5 ? d - 1 : weekday(d) === 6 ? d + 1 : d);
+
+const years = new Map();
+// Map of day -> name: the days the US stock market is shut in year y.
+export function usHolidays(y) {
+  let h = years.get(y);
+  if (h) return h;
+  h = new Map();
+  if (weekday(dayOf(y, 1, 1)) !== 5) h.set(observed(dayOf(y, 1, 1)), "New Year's Day"); // a Saturday one is not made up
+  h.set(nth(y, 1, 0, 3), 'Martin Luther King Jr. Day');
+  h.set(nth(y, 2, 0, 3), "Presidents' Day");
+  h.set(easter(y) - 2, 'Good Friday');
+  h.set(nth(y, 5, 0, -1), 'Memorial Day');
+  if (y >= 2022) h.set(observed(dayOf(y, 6, 19)), 'Juneteenth');
+  h.set(observed(dayOf(y, 7, 4)), 'Independence Day');
+  h.set(nth(y, 9, 0, 1), 'Labor Day');
+  h.set(nth(y, 11, 3, 4), 'Thanksgiving');
+  h.set(observed(dayOf(y, 12, 25)), 'Christmas');
+  for (const [d, n] of SPECIAL) if (ymd(d)[0] === y) h.set(d, n);
+  years.set(y, h);
+  return h;
+}
+// The holiday's name if the US stock market is shut that day, else null.
+export const usHoliday = (n) => usHolidays(ymd(n)[0]).get(n) || null;
+// Does the US stock market close at 13:00 that day? The day after Thanksgiving, and July 3 and
+// December 24 when they are trading days.
+export function usEarlyClose(n) {
+  if (weekday(n) >= 5 || usHoliday(n)) return false;
+  const [y, m, d] = ymd(n);
+  return n === nth(y, 11, 3, 4) + 1 || (m === 7 && d === 3) || (m === 12 && d === 24);
+}
+export const usCloseMin = (n) => (usEarlyClose(n) ? 13 * 60 : 16 * 60);
+// Seconds from a daily bar's time (midnight of its day, wall clock) to that session's close.
+export const dayCloseSec = (t) => usCloseMin(Math.floor(t / 86400)) * 60;
+
+const FULL = ['Christmas', "New Year's Day", 'Good Friday'];
+const INDEX_FUTURES = ['ES', 'NQ', 'YM', 'RTY', 'MES', 'MNQ', 'MYM', 'M2K', 'NKD'];
+// The minute of New York day n from which a holiday shuts this future until 18:00, else null:
+// 0 on Christmas, New Year's Day and Good Friday; an early halt on the other holidays (13:00 for
+// stock-index futures, 14:30 for the rest); 13:15 and 13:45 on a 13:00 stock-market close.
+export function futuresHalt(symbol, n) {
+  const name = usHoliday(n), index = INDEX_FUTURES.includes(symbol.slice(0, -2).toUpperCase());
+  if (FULL.includes(name)) return 0;
+  if (name && !SPECIAL.has(n)) return index ? 13 * 60 : 14 * 60 + 30;
+  if (usEarlyClose(n)) return index ? 13 * 60 + 15 : 13 * 60 + 45;
+  return null;
+}

@@ -2,6 +2,7 @@
 // answers as server.py on the same inputs. tests/parity.json is written by tests/make_parity.py.
 import { readFileSync } from 'node:fs';
 import * as S from '../web/js/static.js';
+import * as Cal from '../web/js/calendar.js';
 import { packFromBars, decodePack } from '../web/js/markets.js';
 import { check, done } from './fixture.mjs';
 
@@ -17,6 +18,8 @@ const same = (a, b, path = '') => {
   return null;
 };
 const run = {
+  calendar: ([n]) => [Cal.usHoliday(n), Cal.usEarlyClose(n), Cal.usCloseMin(n), Cal.futuresHalt('NQ=F', n), Cal.futuresHalt('CL=F', n), Cal.dayCloseSec(n * 86400)],
+  marketDay: (a) => S.marketDay(...a),
   sessionOpen: (a) => S.sessionOpen(...a), hlCoin: (a) => S.hlCoin(...a), round: (a) => S.round(...a),
   liveAnchor: (a) => S.liveAnchor(...a), anchorFrom1m: (a) => S.anchorFrom1m(...a),
   spliceLive: (a) => S.spliceLive(...a), spliceExt: (a) => S.spliceExt(...a),

@@ -110,7 +110,7 @@ What to keep in mind:
 ### Stocks outside regular hours
 
 A stock chart continues past the 16:00 close. Where the exchange printed in the pre-market or
-after hours (04:00–20:00 ET on weekdays) those prints are shown as they are; that works for every
+after hours (04:00–20:00 ET on trading days, to 17:00 after a 13:00 close) those prints are shown as they are; that works for every
 stock. Where there are no prints — overnight, weekends, a thin pre-market — 42 stocks and ETFs
 are filled in from the Hyperliquid perpetual on the same name, scaled to the last real print, so
 each new print re-anchors the estimate. Estimated bars are faded; the stretch is shaded and
@@ -139,6 +139,23 @@ low), and did not have enough prints to judge COST, IBM, STRC, QCOM or EWZ. No l
 passed: natural gas 3.0x, copper 2.8x, platinum 2.9x, Nikkei 2.1x, palladium 1.8x, heating oil
 0.8x. On the euro, yen and pound futures the old price is only 1.5–1.8 bp off ten minutes later, and
 the perpetual did no better.
+
+### Holidays and short days
+
+The US calendar is built in, by rule (`server.py`: `us_holidays`, `us_early_close`; the page's copy
+is `web/js/calendar.js`): the stock market's holidays, and its 13:00 closes on the day after
+Thanksgiving, July 3 and December 24. Checked on 2026-12-24 against ten years of SPY, the rule names
+every weekday without a daily bar (95 of 95) and every short session in two years of hourly bars
+(7 of 7). So on a holiday a stock chart says "market closed (Christmas)" and shows a "holiday"
+estimate instead of waiting for a session that will not come, and on a short day after-hours
+prints and estimates start at 13:00 rather than 16:00.
+
+Futures follow CME's holiday hours as far as they are certain: shut from the evening before
+through 18:00 on Christmas, New Year's Day and Good Friday; an early halt until 18:00 on the other
+holidays (13:00 for stock-index futures, 14:30 for the rest); 13:15 and 13:45 on a short day. No
+live estimate is drawn while a future is shut. Not modelled: the grains' own holiday hours,
+currencies (thin, but they trade), other countries' holidays, and closures nobody can know in
+advance (a day of mourning is added to the list when it is announced).
 
 ### Streaming
 
@@ -322,6 +339,7 @@ web/js/data.js       fetch, cache, derived timeframes, higher-timeframe alignmen
 metrics.py           Prometheus metrics registry and text format    monitoring/  scrape config, alert rules
 web/js/static.js     data backend for the shared page: snapshot + live fill in the browser
 web/js/stream.js     trades pushed from Hyperliquid (WebSocket) onto charts and the watchlist
+web/js/calendar.js   US market holidays and 13:00 closes, by rule (the page's copy of server.py's)
 tools/proxy_check.py measures whether a Hyperliquid market is a good live proxy for a future or stock
 web/js/markets.js    Markets view: breadth, heat map, sector table, movers
 web/universe.json    stock list with sectors (written by tools/make_universe.py)

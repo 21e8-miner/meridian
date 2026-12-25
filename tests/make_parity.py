@@ -23,6 +23,26 @@ for start in (ts(2026, 11, 13, 0, 0), ts(2026, 7, 9, 0, 0)):
             for lag in (0, 20):
                 add("sessionOpen", [sym, u, lag], server.session_open(sym, datetime.fromtimestamp(u, ET), lag=lag))
 
+# 1b. the US calendar: every day of 2015-2035 (holiday name, 13:00 close, futures halts), and
+# sessions every 31 minutes across holidays of each kind (a 13:00 close before a Friday Christmas,
+# Thanksgiving week, Good Friday, a Monday holiday, New Year, a Friday Independence Day kept on July 3)
+from datetime import date, timedelta
+d = date(2015, 1, 1)
+while d < date(2036, 1, 1):
+    n = d.toordinal() - 719163
+    if server.us_holiday(d) or server.us_early_close(d) or d.day in (1, 15):
+        add("calendar", [n], [server.us_holiday(d), server.us_early_close(d), server.us_close_min(d), server.futures_halt("NQ=F", d), server.futures_halt("CL=F", d), server.day_close_sec(n * 86400)])
+    d += timedelta(days=1)
+for (y, mo, dd, days) in ((2026, 12, 23, 4), (2026, 11, 25, 3), (2026, 4, 2, 2), (2026, 9, 6, 2), (2026, 12, 31, 2), (2026, 7, 2, 2), (2025, 1, 9, 1), (2027, 12, 23, 2)):
+    start = ts(y, mo, dd, 0, 0)
+    for k in range(0, days * 24 * 60, 31):
+        u = start + k * 60
+        for sym in ("NQ=F", "CL=F", "SPY", "EURUSD=X"):
+            for lag in (0, 20):
+                add("sessionOpen", [sym, u, lag], server.session_open(sym, datetime.fromtimestamp(u, ET), lag=lag))
+            if k % 4 == 0:
+                add("marketDay", [sym, u], server.market_day(sym, datetime.fromtimestamp(u, ET)))
+
 def series(t0, n, step, p0, tf, sym="NQ=F", typ="FUTURE", asof=None, zero_tail=0):
     T, O, H, L, C, V, p = [], [], [], [], [], [], p0
     for i in range(n):
