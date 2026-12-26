@@ -31,6 +31,7 @@ npm test
 | `tests/markets.mjs` | Markets view: period changes by calendar (holidays, month ends, year to date), breadth, treemap layout (areas, bounds, no overlap), tile colors |
 | `tests/stream.mjs` | streamed trades: which charts follow which market, how a trade moves an estimate (ratio, poll time, bar bounds, daily sessions untouched), new bars from pushed candles, subscriptions and reconnects against a stand-in socket |
 | `tests/parity.mjs` | the browser port of the live fill and of the market summary rows gives the same results as the Python (cases written by `tests/make_parity.py`) |
+| `tests/calendar.mjs` | the page's US calendar: holidays, short days, futures halts, the Good Friday jobs-report session, a foreign stock's own close, time-zone offsets across a clock change |
 | `tests/test_server.py` | provider parsing: null rows, stub bars, wall-clock times, duplicate sessions, adjusted closes; market sessions; the live fill (projection maths, agreement across timeframes, market hours); the shared-site build (which series are due, across closes, weekends, holidays and a clock change); the metrics (text format, histogram arithmetic, provider failure counting, the `/metrics` endpoint on a live local server) |
 
 ## What is in it
@@ -152,10 +153,14 @@ prints and estimates start at 13:00 rather than 16:00.
 
 Futures follow CME's holiday hours as far as they are certain: shut from the evening before
 through 18:00 on Christmas, New Year's Day and Good Friday; an early halt until 18:00 on the other
-holidays (13:00 for stock-index futures, 14:30 for the rest); 13:15 and 13:45 on a short day. No
-live estimate is drawn while a future is shut. Not modelled: the grains' own holiday hours,
-currencies (thin, but they trade), other countries' holidays, and closures nobody can know in
-advance (a day of mourning is added to the list when it is announced).
+holidays (13:00 for stock-index, Treasury and currency futures, 14:30 for energy and metals); 13:15
+and 13:45 on a short day. When Good Friday is the first Friday of the month the jobs report comes
+out that morning, and the first group trades from Thursday evening until 09:15 (2015, 2021, 2023,
+2026; the provider's bars show ES trading that Thursday evening in 2026 and not in 2025). No live
+estimate is drawn while a future is shut. Not modelled: the grains' own holiday hours, spot
+currencies (thin, but they trade), other countries' holidays (a stock of another market keeps its
+own closing time whatever the US calendar says), and closures nobody can know in advance (a day
+of mourning is added to the list when it is announced).
 
 ### Streaming
 
@@ -170,8 +175,11 @@ on as before.
 
 Price and drawn-line alerts on a future with a live estimate or on an `XYZ:` market are checked on
 every trade as well as once a minute, and say "live" when a trade set them off. An alert on a stock
-is not: outside regular hours its newest value is an estimate, and the minute check reads the
-session's close.
+is not: a perpetual's trades are not prints of the stock. Its minute check reads the session's close
+for a price alert, and for a line alert the bars of the chart the line was drawn on; outside regular
+hours on an intraday chart those include the estimate, and the alert says "an estimate" if it fires
+on one. If the minute check cannot be read (the server stopped, the network down), trades stop
+counting after about three minutes rather than being judged against an old level.
 
 ## The shared page
 

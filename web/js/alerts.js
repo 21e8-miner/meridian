@@ -10,13 +10,21 @@ import { follows } from './stream.js';
 let list = store.get('alerts', []), bots = store.get('bots', []), log = store.get('alertlog', []), unseen = store.get('alerts.unseen', 0);
 let root = null, timer = null, busy = false, again = false;
 const persist = () => { store.set('alerts', list); store.set('bots', bots); store.set('alertlog', log.slice(0, 200)); store.set('alerts.unseen', unseen); bus.emit('alerts'); badge(); if (root) draw(); };
-function badge() { const b = document.getElementById('alert-badge'); if (!b) return; b.hidden = !unseen; b.textContent = unseen; }
+function badge() { const b = typeof document === 'undefined' ? null : document.getElementById('alert-badge'); if (!b) return; b.hidden = !unseen; b.textContent = unseen; }
 
+// What the checks read and how they tell the user; tests put stand-ins here.
+export const io = {
+  getBars,
+  notify(msg) {
+    toast(msg, 'ok', 9000);
+    try { if (window.Notification && Notification.permission === 'granted') new Notification('Meridian alert', { body: msg }); } catch { /* notifications unavailable */ }
+  },
+};
 function fire(msg, symbol, tf) {
   log.unshift({ at: Date.now(), msg, symbol, tf }); unseen++;
-  toast(msg, 'ok', 9000);
-  try { if (window.Notification && Notification.permission === 'granted') new Notification('Meridian alert', { body: msg }); } catch { /* notifications unavailable */ }
+  io.notify(msg);
 }
+export const peek = () => ({ list, log, watch }); // for tests
 
 export const priceLevels = (symbol) => list.filter((a) => a.active && a.kind === 'price' && a.symbol === symbol).map((a) => ({ price: a.price, label: '' }));
 export function addPriceAlert(symbol, price) { list.unshift({ id: uid(), kind: 'price', symbol, price: Number(price), active: true, side: null, created: Date.now() }); persist(); tick(); }
@@ -27,17 +35,22 @@ export function addBot(b) { bots.unshift({ id: uid(), active: true, seen: 0, cre
 // ── checked on every trade ──
 // A price or line alert whose symbol follows a live Hyperliquid market (a future's live estimate, an
 // XYZ: chart) need not wait for the minute: `watch` keeps, per alert, the market and ratio its last
-// check found. A stock's overnight estimate is left out: the minute check reads the session's close
-// there, and an alert should not fire on an estimate the chart itself draws dotted.
-const watch = new Map(); // alert id -> { coin, ratio, asof }
-export function watchFor(bars) {
+// check found, and when it found them. A stock's overnight estimate is left out: trades of a
+// perpetual are not prints of the stock. (The minute check is another matter: a price alert reads the
+// session's close there, a line alert the bars of the chart it was drawn on, estimates included,
+// and says so when it fires on one.)
+const watch = new Map(); // alert id -> { coin, ratio, asof, at }
+// A watch is only as good as its last check: the ratio and a sloping line's level go stale. Past
+// this age (the minute check has failed three times running) trades stop counting.
+export const WATCH_MAX_AGE = 200000;
+export function watchFor(bars, nowMs = Date.now()) {
   const f = follows(bars);
   if (!f || f.kind === 'ext') return null;
-  return { coin: f.coin, ratio: f.ratio, asof: bars.live ? bars.live.asof : (bars.meta && bars.meta.asof) || 0 };
+  return { coin: f.coin, ratio: f.ratio, asof: bars.live ? bars.live.asof : (bars.meta && bars.meta.asof) || 0, at: nowMs };
 }
 // The side a trade puts the price on when that is a cross of alert `a`'s level, else null.
 export function liveCross(a, w, coin, px, atMs) {
-  if (!a.active || !a.side || !w || w.coin !== coin || !(px > 0) || !(a.level > 0) || atMs / 1000 <= w.asof) return null;
+  if (!a.active || !a.side || !w || w.coin !== coin || !(px > 0) || !(a.level > 0) || atMs / 1000 <= w.asof || atMs - w.at > WATCH_MAX_AGE) return null;
   const side = px * w.ratio >= a.level ? 'above' : 'below';
   return side === a.side ? null : side;
 }
@@ -76,22 +89,27 @@ export async function tick() {
       if (!a.active) continue;
       try {
         if (a.kind === 'price' || a.kind === 'line') {
-          const bars = await getBars(a.symbol, a.kind === 'line' ? a.tf : '1d', { maxAge: 50000 }), n = bars.t.length, px = bars.c[n - 1];
+          // an alert with no side yet (new or re-armed) takes it from a fresh read: a copy up to 50 s
+          // old could put the price on the wrong side, and the next trade would then "cross"
+          const bars = await io.getBars(a.symbol, a.kind === 'line' ? a.tf : '1d', { maxAge: a.side ? 50000 : 3000 }), n = bars.t.length, px = bars.c[n - 1];
+          if (!a.active || !list.includes(a)) continue; // a trade fired it, or the user paused or deleted it, while the request was out
           const level = a.kind === 'price' ? a.price : lineLevel(a, bars), side = px >= level ? 'above' : 'below';
           a.level = level; a.lastPx = px;
           const w = watchFor(bars), had = watch.get(a.id); if (w) watch.set(a.id, w); else watch.delete(a.id);
-          if ((w && w.coin) !== (had && had.coin)) changed = true; // the app follows a different set of markets
-          if (a.side && side !== a.side) { fire(`${a.symbol} crossed ${side} ${a.kind === 'line' ? 'your line at ' : ''}${fmtPrice(level)} (last ${fmtPrice(px)})`, a.symbol, a.tf); a.active = false; a.firedAt = Date.now(); changed = true; }
+          if ((w ? w.coin : null) !== (had ? had.coin : null)) changed = true; // the app follows a different set of markets
+          const est = bars.live && bars.live.kind === 'ext' && bars.live.isEst ? `, an estimate via ${bars.live.src.split(':')[1]} perp` : '';
+          if (a.side && side !== a.side) { fire(`${a.symbol} crossed ${side} ${a.kind === 'line' ? 'your line at ' : ''}${fmtPrice(level)} (last ${fmtPrice(px)}${a.kind === 'line' ? est : ''})`, a.symbol, a.tf); a.active = false; a.firedAt = Date.now(); changed = true; }
           else if (!a.side) { a.side = side; changed = true; }
         } else {
-          const base = await getBars(a.symbol, a.tf, { maxAge: 50000 }), byTf = new Map([[a.tf, base]]);
-          for (const tf of requiredTfs(a.rs, a.tf)) if (!byTf.has(tf)) byTf.set(tf, await getBars(a.symbol, tf, { maxAge: 50000 }));
+          const base = await io.getBars(a.symbol, a.tf, { maxAge: 50000 }), byTf = new Map([[a.tf, base]]);
+          for (const tf of requiredTfs(a.rs, a.tf)) if (!byTf.has(tf)) byTf.set(tf, await io.getBars(a.symbol, tf, { maxAge: 50000 }));
+          if (!a.active || !list.includes(a)) continue;
           const n = base.t.length, hit = evalRuleset(a.rs, base, byTf).mask[n - 1];
           a.state = hit;
           if (hit && a.lastT !== base.t[n - 1]) { a.lastT = base.t[n - 1]; fire(`${a.symbol} ${tfLabel(a.tf)}: ${describeRuleset(a.rs, a.tf)}`, a.symbol, a.tf); if (!a.repeat) { a.active = false; a.firedAt = Date.now(); } changed = true; }
         }
         a.error = null;
-      } catch (e) { a.error = e.message; }
+      } catch (e) { a.error = e.message; if (watch.delete(a.id)) changed = true; } // no check, no watch: trades are not judged on an old ratio and level
     }
     for (const b of bots) {
       if (!b.active) continue;

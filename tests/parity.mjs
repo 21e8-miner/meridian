@@ -18,7 +18,8 @@ const same = (a, b, path = '') => {
   return null;
 };
 const run = {
-  calendar: ([n]) => [Cal.usHoliday(n), Cal.usEarlyClose(n), Cal.usCloseMin(n), Cal.futuresHalt('NQ=F', n), Cal.futuresHalt('CL=F', n), Cal.dayCloseSec(n * 86400)],
+  calendar: ([n]) => [Cal.usHoliday(n), Cal.usEarlyClose(n), Cal.usCloseMin(n), Cal.futuresHalt('NQ=F', n), Cal.futuresHalt('CL=F', n), Cal.dayCloseSec(n * 86400), Cal.futuresHalt('ZN=F', n), Cal.futuresHalt('6E=F', n), Cal.futuresHalt('mes=F', n),
+    S.dayClose('SPY', n * 86400), S.dayClose('7203.T', n * 86400), S.dayClose('HSBA.L', n * 86400)],
   marketDay: (a) => S.marketDay(...a),
   sessionOpen: (a) => S.sessionOpen(...a), hlCoin: (a) => S.hlCoin(...a), round: (a) => S.round(...a),
   liveAnchor: (a) => S.liveAnchor(...a), anchorFrom1m: (a) => S.anchorFrom1m(...a),

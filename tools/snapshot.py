@@ -57,7 +57,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -158,6 +158,18 @@ def last_close(now: float) -> float:
             if c <= d:
                 return c.timestamp()
         day -= timedelta(days=1)
+
+
+def session_state(now: float, day: int | None, trading: bool, closed: float) -> tuple:
+    """(trading, closed) corrected by what has actually traded: `day` is the wall-clock day (days
+    from 1970) of SPY's newest regular 1-minute bar, None if unknown. If that is not today, the
+    market is not in session whatever the clock and the calendar say (a closure nobody listed), and
+    the last session ended no later than that day's close."""
+    if day is None or day == int(server._wall_fn("America/New_York")(now)) // 86400:
+        return trading, closed
+    d = date.fromordinal(719163 + day)
+    m = server.us_close_min(d)
+    return False, min(closed, datetime(d.year, d.month, d.day, m // 60, m % 60, tzinfo=server.ET).timestamp())
 
 
 def due_score(stamp: float | None, tf: str, now: float, trading: bool, closed: float | None = None, targets: dict | None = None) -> float:
@@ -804,12 +816,7 @@ def main():
             day = b.yahoo("SPY", "1m")["t"][-1] // 86400
         except Exception:
             pass  # go by the clock alone
-    if day is not None:
-        if day != int(server._wall_fn("America/New_York")(now)) // 86400:
-            trading = False
-            d = time.gmtime(day * 86400)
-            m = server.us_close_min(date(d.tm_year, d.tm_mon, d.tm_mday))
-            closed = min(closed, datetime(d.tm_year, d.tm_mon, d.tm_mday, m // 60, m % 60, tzinfo=server.ET).timestamp())
+    trading, closed = session_state(now, day, trading, closed)
     due2, rest2 = plan_refresh(prev, keys2, now, b.budget, trading, closed)
     due3, rest3 = plan_refresh(prev, keys3, now, broad_budget, trading, closed, BROAD_TARGET)
     duec, restc = plan_refresh(prev, keysc, now, int(scale * CRYPTO_BUDGET), True, closed)  # crypto never closes

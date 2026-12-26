@@ -53,7 +53,7 @@ export class Chart {
   setBars(bars, { keepView = false } = {}) {
     const same = this.bars && bars && this.bars.symbol === bars.symbol && this.bars.tf === bars.tf;
     const grew = same ? bars.t.length - this.bars.t.length : 0;
-    this.bars = bars; this.ha = null; this.msgEl.textContent = '';
+    this.bars = bars; this.ha = null; this.msgEl.textContent = ''; this.nBars = bars ? bars.t.length : 0;
     if (bars) {
       const n = bars.t.length, d = [];
       for (let i = Math.max(1, n - 60); i < n; i++) d.push(bars.t[i] - bars.t[i - 1]);
@@ -63,8 +63,14 @@ export class Chart {
     }
     this.buildLegend(); this.invalidate();
   }
-  // The newest bar changed in place (a streamed trade): redraw without resetting anything.
-  tick() { this.ha = null; this.lgI = -1; this.updateLegend(); this.invalidate(); }
+  // The newest bar changed in place (a streamed trade), or the stream added bars to the series this
+  // chart holds: follow them as a poll's longer series would be followed, then redraw. (setBars alone
+  // cannot: by the next poll the series it compares against has already grown.)
+  tick() {
+    const g = this.bars ? this.bars.t.length - this.nBars : 0;
+    if (g > 0) { this.view.right += g; this.nBars += g; }
+    this.ha = null; this.lgI = -1; this.updateLegend(); this.invalidate();
+  }
   setMessage(m) { this.msgEl.textContent = m || ''; }
   setIndicators(list) { this.inds = list; this.buildLegend(); this.invalidate(); }
   setAuto(a) { this.auto = a || {}; this.lgI = -1; this.invalidate(); }

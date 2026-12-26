@@ -58,14 +58,25 @@ export const usCloseMin = (n) => (usEarlyClose(n) ? 13 * 60 : 16 * 60);
 export const dayCloseSec = (t) => usCloseMin(Math.floor(t / 86400)) * 60;
 
 const FULL = ['Christmas', "New Year's Day", 'Good Friday'];
-const INDEX_FUTURES = ['ES', 'NQ', 'YM', 'RTY', 'MES', 'MNQ', 'MYM', 'M2K', 'NKD'];
+const EARLY_HALT_FUTURES = ['ES', 'NQ', 'YM', 'RTY', 'MES', 'MNQ', 'MYM', 'M2K', 'NKD', // stock indexes
+  'ZT', 'ZF', 'ZN', 'TN', 'ZB', 'UB',                                                    // Treasuries
+  '6A', '6B', '6C', '6E', '6J', '6M', '6N', '6S'];                                       // currencies
 // The minute of New York day n from which a holiday shuts this future until 18:00, else null:
 // 0 on Christmas, New Year's Day and Good Friday; an early halt on the other holidays (13:00 for
-// stock-index futures, 14:30 for the rest); 13:15 and 13:45 on a 13:00 stock-market close.
+// stock-index, interest-rate and currency futures, 14:30 for energy and metals); 13:15 and 13:45 on
+// a 13:00 stock-market close. A Good Friday that is the first Friday of its month is the jobs
+// report's morning: the first group trades until 09:15.
 export function futuresHalt(symbol, n) {
-  const name = usHoliday(n), index = INDEX_FUTURES.includes(symbol.slice(0, -2).toUpperCase());
+  const name = usHoliday(n), first = EARLY_HALT_FUTURES.includes(symbol.slice(0, -2).toUpperCase());
+  if (name === 'Good Friday' && first && ymd(n)[2] <= 7) return 9 * 60 + 15;
   if (FULL.includes(name)) return 0;
-  if (name && !SPECIAL.has(n)) return index ? 13 * 60 : 14 * 60 + 30;
-  if (usEarlyClose(n)) return index ? 13 * 60 + 15 : 13 * 60 + 45;
+  if (name && !SPECIAL.has(n)) return first ? 13 * 60 : 14 * 60 + 30;
+  if (usEarlyClose(n)) return first ? 13 * 60 + 15 : 13 * 60 + 45;
   return null;
 }
+
+// 795 -> '1:15 pm'
+export const clock = (m) => `${((Math.floor(m / 60) + 11) % 12) + 1}:${String(m % 60).padStart(2, '0')} ${m < 720 ? 'am' : 'pm'}`;
+// What the status line says about a short day: only while the early close is still ahead (a future
+// is open again that evening, and `early` stands for the whole New York day).
+export const earlyNote = (early, nyMinute) => (early && nyMinute < early ? `closes early today, ${clock(early)} ET` : null);

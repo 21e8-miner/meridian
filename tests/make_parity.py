@@ -31,13 +31,15 @@ d = date(2015, 1, 1)
 while d < date(2036, 1, 1):
     n = d.toordinal() - 719163
     if server.us_holiday(d) or server.us_early_close(d) or d.day in (1, 15):
-        add("calendar", [n], [server.us_holiday(d), server.us_early_close(d), server.us_close_min(d), server.futures_halt("NQ=F", d), server.futures_halt("CL=F", d), server.day_close_sec(n * 86400)])
+        add("calendar", [n], [server.us_holiday(d), server.us_early_close(d), server.us_close_min(d), server.futures_halt("NQ=F", d), server.futures_halt("CL=F", d), server.day_close_sec(n * 86400), server.futures_halt("ZN=F", d), server.futures_halt("6E=F", d), server.futures_halt("mes=F", d),
+                         server.day_close_sec(n * 86400, "SPY"), server.day_close_sec(n * 86400, "7203.T"), server.day_close_sec(n * 86400, "HSBA.L")])
     d += timedelta(days=1)
-for (y, mo, dd, days) in ((2026, 12, 23, 4), (2026, 11, 25, 3), (2026, 4, 2, 2), (2026, 9, 6, 2), (2026, 12, 31, 2), (2026, 7, 2, 2), (2025, 1, 9, 1), (2027, 12, 23, 2)):
+# (and a Good Friday without the jobs report, and the two Sundays the clocks change)
+for (y, mo, dd, days) in ((2026, 12, 23, 4), (2026, 11, 25, 3), (2026, 4, 2, 2), (2026, 9, 6, 2), (2026, 12, 31, 2), (2026, 7, 2, 2), (2025, 1, 9, 1), (2027, 12, 23, 2), (2025, 4, 17, 2), (2026, 3, 7, 2), (2026, 10, 31, 2)):
     start = ts(y, mo, dd, 0, 0)
     for k in range(0, days * 24 * 60, 31):
         u = start + k * 60
-        for sym in ("NQ=F", "CL=F", "SPY", "EURUSD=X"):
+        for sym in ("NQ=F", "CL=F", "SPY", "EURUSD=X", "ZN=F"):
             for lag in (0, 20):
                 add("sessionOpen", [sym, u, lag], server.session_open(sym, datetime.fromtimestamp(u, ET), lag=lag))
             if k % 4 == 0:

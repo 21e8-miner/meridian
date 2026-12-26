@@ -226,31 +226,43 @@ def us_close_min(d: date) -> int:
     return 13 * 60 if us_early_close(d) else 16 * 60
 
 
-def day_close_sec(t: int) -> int:
+def day_close_sec(t: int, symbol: str | None = None) -> int:
     """Seconds from a daily bar's time (midnight of its day, as wall-clock seconds) to that
-    session's close: 16:00, or 13:00 on a short day."""
+    session's close: 16:00 in New York, or 13:00 on a short day; for a stock of another market
+    (world_session) that market's own close, whatever the US calendar says."""
+    w = world_session(symbol) if symbol else None
+    if w:
+        return w[2] * 60
     return us_close_min(date.fromordinal(719163 + int(t) // 86400)) * 60
 
 
 # Futures on those days, as CME's Globex keeps them (checked against 2025's hourly bars, the last
 # year the provider published holiday sessions): shut from the evening before through 18:00 on
-# Christmas, New Year's Day and Good Friday; on the other holidays trading halts early (13:00 for
-# stock-index futures, 14:30 for the rest) until 18:00; on a 13:00 stock-market close, at 13:15
-# and 13:45. Grains keep different holiday hours and have no live estimate; they are not modelled.
+# Christmas, New Year's Day and Good Friday; on the other holidays trading halts early until 18:00
+# (13:00 for stock-index, interest-rate and currency futures, 14:30 for energy and metals); on a
+# 13:00 stock-market close, at 13:15 and 13:45. One exception to Good Friday: when it is the first
+# Friday of the month the jobs report comes out that morning, and the first group trades from
+# Thursday evening until 09:15 (2015, 2021, 2023, 2026; the provider's bars show ES trading that
+# Thursday evening in 2026 and not in 2025, energy and metals in neither). Grains keep different
+# holiday hours and have no live estimate; they are not modelled.
 FUTURES_FULL_HOLIDAYS = ("Christmas", "New Year's Day", "Good Friday")
-INDEX_FUTURES = ("ES", "NQ", "YM", "RTY", "MES", "MNQ", "MYM", "M2K", "NKD")
+EARLY_HALT_FUTURES = ("ES", "NQ", "YM", "RTY", "MES", "MNQ", "MYM", "M2K", "NKD",      # stock indexes
+                      "ZT", "ZF", "ZN", "TN", "ZB", "UB",                                # Treasuries
+                      "6A", "6B", "6C", "6E", "6J", "6M", "6N", "6S")                    # currencies
 
 
 def futures_halt(symbol: str, d: date):
     """The minute of New York day d from which a holiday shuts this future until 18:00, else None."""
     name = us_holiday(d)
-    index = symbol[:-2].upper() in INDEX_FUTURES
+    first = symbol[:-2].upper() in EARLY_HALT_FUTURES
+    if name == "Good Friday" and first and d.day <= 7:
+        return 9 * 60 + 15
     if name in FUTURES_FULL_HOLIDAYS:
         return 0
     if name and d not in US_SPECIAL:
-        return 13 * 60 if index else 14 * 60 + 30
+        return 13 * 60 if first else 14 * 60 + 30
     if us_early_close(d):
-        return 13 * 60 + 15 if index else 13 * 60 + 45
+        return 13 * 60 + 15 if first else 13 * 60 + 45
     return None
 
 
@@ -592,11 +604,11 @@ def _wall_fn(tzname: str | None):
     cache: dict[int, int] = {}
 
     def wall(utc: float) -> int:
-        day = int(utc) // 86400
-        off = cache.get(day)
+        hour = int(utc) // 3600  # by the hour, not the day: a clock change happens inside a UTC day
+        off = cache.get(hour)
         if off is None:
             off = int(datetime.fromtimestamp(utc, tz).utcoffset().total_seconds())
-            cache[day] = off
+            cache[hour] = off
         return int(utc) + off
 
     return wall
@@ -758,7 +770,7 @@ def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, no
         return data
     k, daily = len(T) - 1, tf == "1d"
     wall = _wall_fn(data["meta"].get("tz"))
-    rth_end = T[k] + day_close_sec(T[k]) if daily else T[k] + INTERVAL_SEC[tf]
+    rth_end = T[k] + day_close_sec(T[k], data["symbol"]) if daily else T[k] + INTERVAL_SEC[tf]
     rows = [r for r in zip(ext["t"], ext["o"], ext["h"], ext["l"], ext["c"], ext["v"]) if r[0] >= rth_end]
     pw = [(wall(u), o, h, l, c) for (u, o, h, l, c) in proxy]
     mins, last_real = stock_minutes(rth_end, data["c"][k], rows, pw, wall(now))
@@ -828,7 +840,7 @@ def _add_live(data: dict) -> dict:
             ext = get_bars(symbol, "x1m")
             coin, proxy = STOCK_PROXY.get(symbol), []
             if coin:
-                start = to_utc(data["t"][-1] + (day_close_sec(data["t"][-1]) if tf == "1d" else INTERVAL_SEC[tf])) - 300
+                start = to_utc(data["t"][-1] + (day_close_sec(data["t"][-1], symbol) if tf == "1d" else INTERVAL_SEC[tf])) - 300
                 if now - start <= MAX_PROXY_MINUTES * 60:
                     try:
                         proxy = proxy_minutes(coin, start)

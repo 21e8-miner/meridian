@@ -23,7 +23,8 @@ export function hlCoin(symbol) {
 export function follows(b) {
   if (!b || !b.t || !b.t.length) return null;
   const own = hlCoin(b.symbol);
-  if (own && b.meta && b.meta.exchange === 'Hyperliquid') return { coin: own, ratio: 1, kind: 'native' };
+  // (weekly and monthly bars are left to the poll, so they follow nothing: no subscription, no "streaming")
+  if (own && b.meta && b.meta.exchange === 'Hyperliquid') return TF[b.tf] && TF[b.tf].sec < 604800 ? { coin: own, ratio: 1, kind: 'native' } : null;
   const lv = b.live;
   if (lv && lv.isEst && lv.src && lv.ratio > 0) return { coin: lv.src, ratio: lv.ratio, kind: lv.kind };
   return null;
@@ -70,7 +71,9 @@ function nativeTick(b, v, nowUtc, candle) {
     return true;
   }
   if (!sec || sec >= 604800) return false;
-  const bucket = Math.floor(nowUtc / sec) * sec;
+  // the bar a trade belongs to is the one holding its candle's minute, not the one the page's clock
+  // is in when the push is handled (late by a moment, or re-applied after a poll, or a slow clock)
+  const at = candle && candle.t >= 0 ? Math.floor(candle.t / 1000) : nowUtc, bucket = Math.floor(at / sec) * sec;
   if (bucket > last) { push(b, bucket, v, v, v, v, 0); return true; }
   if (bucket < last) return false;
   b.c[n - 1] = v;
@@ -93,7 +96,7 @@ export class Stream {
   constructor(onTick, { url = WS_URL, WebSocketImpl = globalThis.WebSocket } = {}) {
     this.onTick = onTick; this.url = url; this.WS = WebSocketImpl;
     this.wanted = new Set(); this.subbed = new Set(); this.last = new Map();
-    this.ws = null; this.backoff = 1000; this.timer = null; this.ping = null; this.lastMsg = 0;
+    this.ws = null; this.backoff = 1000; this.timer = null; this.waiting = false; this.ping = null; this.lastMsg = 0;
   }
   get connected() { return !!this.ws && this.ws.readyState === 1; }
   // Newest trade seen for a coin: { px, at } or undefined.
@@ -101,12 +104,12 @@ export class Stream {
   want(coins) {
     this.wanted = new Set(coins);
     if (!this.WS) return;
-    if (!this.wanted.size) return; // keep an open line; nothing new to ask for
-    if (!this.ws) return this.open();
-    if (this.connected) this.sync();
+    if (this.connected) this.sync(); // drops what is no longer wanted, even when nothing is
+    if (!this.wanted.size || this.ws || this.waiting) return; // nothing to open for, or open(ing), or a retry is waiting its turn
+    this.open();
   }
   open() {
-    clearTimeout(this.timer);
+    clearTimeout(this.timer); this.waiting = false;
     let ws;
     try { ws = new this.WS(this.url); } catch { return this.retry(); }
     this.ws = ws; this.subbed = new Set();
@@ -132,8 +135,9 @@ export class Stream {
     ws.onerror = () => { try { ws.close(); } catch { /* closed already */ } };
   }
   retry() {
-    clearTimeout(this.timer);
+    clearTimeout(this.timer); this.waiting = false;
     if (!this.wanted.size) return;
+    this.waiting = true;
     this.timer = setTimeout(() => this.open(), this.backoff);
     this.backoff = Math.min(30000, this.backoff * 2);
   }

@@ -59,7 +59,16 @@ check('follows: nothing for real prints, a missing ratio or no live at all',
   const next = h1.t[0] + 3600;
   check('hourly Hyperliquid chart: a trade inside the hour moves it; one past the hour opens the next on its UTC grid',
     applyTick(h1, 10.8, 2_000_000, h1.t[0] + 100) && h1.c[0] === 10.8 && applyTick(h1, 10.9, 2_100_000, next + 5) && h1.t.length === 2 && h1.t[1] === next && h1.o[1] === 10.9 && h1.v[1] === 0);
+  // 5m: the bar is the one holding the pushed candle's minute, whatever the page's clock says
+  const B0 = T0 - (T0 % 300), five = () => ({ symbol: 'XYZ:GOLD', tf: '5m', t: [B0], o: [10], h: [11], l: [9], c: [10], v: [5], meta: { exchange: 'Hyperliquid', tz: 'UTC', asof: 1000 } });
+  const f1 = five(), lateOld = applyTick(f1, 10.4, 2_000_000, B0 + 301, cdl(B0 + 240, 10, 10.4, 10, 10.4, 1));
+  check('a push for the old bar\'s last minute, handled just after the boundary, closes the old bar and opens none', lateOld && f1.t.length === 1 && f1.c[0] === 10.4);
+  const f2 = five(), early = applyTick(f2, 10.6, 2_000_000, B0 + 297, cdl(B0 + 300, 10.6, 10.6, 10.6, 10.6, 1));
+  check('a push for the next bar\'s first minute opens it even if the page\'s clock runs a few seconds slow', early && f2.t.length === 2 && f2.t[1] === B0 + 300 && f2.o[1] === 10.6 && f2.c[0] === 10 && f2.h[0] === 11);
+  const f3 = five(); f3.t.push(B0 + 300); f3.o.push(10); f3.h.push(10); f3.l.push(10); f3.c.push(10); f3.v.push(0);
+  check('a push older than the newest bar is ignored', applyTick(f3, 9, 2_000_000, B0 + 301, cdl(B0 + 240, 9, 9, 9, 9, 1)) === false && f3.c[0] === 10 && f3.c[1] === 10);
   const wk = { ...h1, tf: '1w', t: [0], o: [1], h: [1], l: [1], c: [1], v: [1] };
+  check('a weekly or monthly Hyperliquid chart follows nothing (no subscription, no "streaming")', follows(wk) === null && follows({ ...wk, tf: '1mo' }) === null && follows({ ...wk, tf: '1d' }) !== null);
   check('weekly and monthly bars are left to the poll', applyTick(wk, 2, 2_000_000, 9e9) === false && wk.c[0] === 1);
 }
 
@@ -89,14 +98,55 @@ check('follows: nothing for real prints, a missing ratio or no live at all',
   s.open(); open(made[made.length - 1]);
   check('a new line subscribes everything wanted again', JSON.stringify(subs(made[made.length - 1], 'subscribe')) === '["xyz:SP500","xyz:XYZ100"]');
   clearInterval(s.ping);
+  // nothing followed any more: the old subscriptions are dropped, the line stays up
+  const live = made[made.length - 1], n0 = made.length;
+  s.want(new Set());
+  check('wanting nothing unsubscribes everything and forgets the last trades, without closing or reopening',
+    JSON.stringify(subs(live, 'unsubscribe')) === '["xyz:SP500","xyz:XYZ100"]' && s.connected && made.length === n0 && !s.latest('xyz:XYZ100'));
+  s.want(new Set(['xyz:GOLD']));
+  check('... and wanting something again subscribes on the same line', subs(live, 'subscribe').filter((c) => c === 'xyz:GOLD').length === 1 && made.length === n0);
+}
+{
+  // the line cannot be opened: asking again during a wait must not cut the wait short
+  const made = [], waits = [], fire = [];
+  class DeadWS { constructor() { this.readyState = 0; made.push(this); } send() {} close() { this.readyState = 3; this.onclose && this.onclose(); } }
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (f, ms) => { waits.push(ms); fire.push(f); return 0; }; globalThis.clearTimeout = () => {};
+  try {
+    const s = new Stream(() => {}, { WebSocketImpl: DeadWS });
+    s.want(new Set(['xyz:GOLD']));
+    for (let i = 0; i < 6; i++) { made[made.length - 1].close(); s.want(new Set(['xyz:GOLD'])); s.want(new Set(['xyz:GOLD'])); fire[fire.length - 1](); }
+    check('while a retry is waiting, want() opens nothing: one attempt per wait, and the waits keep growing',
+      made.length === 7 && JSON.stringify(waits) === '[1000,2000,4000,8000,16000,30000]', [made.length, waits]);
+  } finally { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; }
+}
+{
+  // the chart follows bars the stream opened (chart.js tick), as it follows a poll's longer series
+  globalThis.window = globalThis.window || { addEventListener() {}, removeEventListener() {}, devicePixelRatio: 1 };
+  globalThis.document = globalThis.document || { documentElement: { dataset: {} }, createElement: () => ({ style: {}, append() {}, classList: { add() {}, toggle() {} }, addEventListener() {}, getContext: () => ({}) }), getElementById: () => null, addEventListener() {} };
+  const { Chart } = await import('../web/js/chart.js');
+  const ch = { bars: null, view: { right: 0, barW: 8, yScale: 1 }, msgEl: {}, inds: [], auto: {}, buildLegend() {}, invalidate() {}, updateLegend() {}, resetView: Chart.prototype.resetView };
+  const M0 = T0 - (T0 % 60), mk = (n, asof) => ({ symbol: 'XYZ:NVDA', tf: '1m', t: Array.from({ length: n }, (_, i) => M0 + 60 * i), o: Array(n).fill(10), h: Array(n).fill(11), l: Array(n).fill(9), c: Array(n).fill(10), v: Array(n).fill(1), meta: { exchange: 'Hyperliquid', tz: 'UTC', asof } });
+  let n = 100, bars = mk(n, M0 + 60 * (n - 1) + 5);
+  Chart.prototype.setBars.call(ch, bars, { keepView: false });
+  const margin0 = ch.view.right - (n - 1), margins = [];
+  for (let m = 0; m < 10; m++) {
+    const tNew = M0 + 60 * n;
+    applyTick(bars, 10.2, (tNew + 2) * 1000, tNew + 2, { t: tNew * 1000, o: '10', h: '10.5', l: '9.5', c: '10.2', v: '3' }); Chart.prototype.tick.call(ch); // the stream opens the bar
+    margins.push(ch.view.right - (bars.t.length - 1));
+    n++; bars = mk(n, tNew + 20); Chart.prototype.setBars.call(ch, bars, { keepView: true });                                                    // then the poll replaces the series
+    margins.push(ch.view.right - (n - 1));
+  }
+  check('bars opened by the stream keep the newest bar in view: the right margin never shrinks', margin0 > 0 && margins.every((x) => x === margin0), [margin0, margins.join()]);
 }
 
 // ── alerts checked on every trade (web/js/alerts.js) ──
 {
   const { watchFor, liveCross } = await import('../web/js/alerts.js');
-  const fut = series(), w = watchFor(fut);
+  const fut = series(), w = watchFor(fut, 1_900_000);
+  const { watchFor: wf0 } = await import('../web/js/alerts.js');
   check('an alert on a future with a live estimate watches its proxy at the estimate\'s ratio, from the poll\'s time',
-    JSON.stringify(w) === JSON.stringify({ coin: 'xyz:XYZ100', ratio: 0.5, asof: 1000 }));
+    JSON.stringify(wf0(fut, 1_500_000)) === JSON.stringify({ coin: 'xyz:XYZ100', ratio: 0.5, asof: 1000, at: 1_500_000 }) && w.at > 0);
   const nat = watchFor({ symbol: 'XYZ:GOLD', tf: '1d', t: [T0], o: [1], h: [1], l: [1], c: [1], v: [1], meta: { exchange: 'Hyperliquid', asof: 500 } });
   check('... and one on a Hyperliquid market watches the market itself', nat.coin === 'xyz:GOLD' && nat.ratio === 1 && nat.asof === 500);
   check('a stock\'s overnight estimate and a plain series are not watched (the minute check reads real prints)',
@@ -107,5 +157,58 @@ check('follows: nothing for real prints, a missing ratio or no live at all',
   check('no cross from another market, a trade no newer than the check, a bad price, or an alert that is paused or has no side yet',
     liveCross(a, w, 'xyz:GOLD', 300, 2_000_000) === null && liveCross(a, w, 'xyz:XYZ100', 300, 1_000_000) === null && liveCross(a, w, 'xyz:XYZ100', NaN, 2_000_000) === null &&
     liveCross({ ...a, active: false }, w, 'xyz:XYZ100', 300, 2_000_000) === null && liveCross({ ...a, side: null }, w, 'xyz:XYZ100', 300, 2_000_000) === null && liveCross(a, null, 'xyz:XYZ100', 300, 2_000_000) === null);
+}
+
+// ── the minute check and the trade check together (alerts.js tick / onTick), on stand-in data ──
+{
+  const A = await import('../web/js/alerts.js');
+  const { bus } = await import('../web/js/util.js');
+  const said = [], asked = [];
+  let saves = 0; bus.on('alerts', () => saves++);
+  A.io.notify = (m) => said.push(m);
+  const liveBars = (close, asof) => ({ ...series({ live: { kind: 'fill', src: 'xyz:XYZ100', ratio: 0.5, isEst: true, asof, price: close } }), tf: '1d', c: [101, 102, close] });
+  // a request the test answers when it chooses
+  let gate = null; const held = () => new Promise((res) => { gate = res; });
+  const now = () => Math.floor(Date.now() / 1000);
+  let serve = async () => liveBars(100, now() - 5);
+  A.io.getBars = (sym, tf, opts) => { asked.push({ sym, tf, ...opts }); return serve(); };
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+  A.addPriceAlert('NQ=F', 105); await settle();
+  const a = A.peek().list[0];
+  check('a new alert takes its side from a fresh read (not a copy up to 50 s old) and watches the market', asked[0].maxAge <= 3000 && a.side === 'below' && [...A.streamCoins()].join() === 'xyz:XYZ100');
+  await A.tick(); await settle();
+  check('later checks may use the cached copy', asked[asked.length - 1].maxAge === 50000);
+
+  // the trade crosses while the minute check's request is out: one alert, not two
+  serve = held; const p = A.tick(); await settle();
+  A.onTick('xyz:XYZ100', 212, Date.now());              // 212 x 0.5 = 106, above 105
+  gate(liveBars(106, now())); await p; await settle();
+  check('a cross seen by a trade while the minute check is in flight fires once', said.length === 1 && /crossed above 105.*live\)$/.test(said[0]) && A.peek().log.length === 1 && !a.active, said);
+
+  // an alert on something no market follows: a quiet minute writes nothing
+  serve = async () => ({ ...series({ live: undefined }), symbol: 'SPY', tf: '1d' });
+  A.addPriceAlert('SPY', 500); await settle();
+  const before = saves; await A.tick(); await settle(); await A.tick(); await settle();
+  check('a quiet minute check of an unwatched alert saves and announces nothing', saves === before, [before, saves]);
+
+  // the minute check starts failing: the watch goes, so trades are not judged on an old level
+  serve = async () => liveBars(100, now() - 5);
+  A.addPriceAlert('ES=F', 105); await settle();
+  const e = A.peek().list[0];
+  check('(set-up) the new alert is watched', A.peek().watch.has(e.id) && e.side === 'below');
+  serve = async () => { throw new Error('server stopped'); };
+  await A.tick(); await settle();
+  A.onTick('xyz:XYZ100', 230, Date.now());
+  check('a failed minute check drops the watch: a later trade does not fire the alert', !A.peek().watch.has(e.id) && e.active && said.length === 1 && e.error === 'server stopped', said);
+  check('a watch older than its limit is not used either', A.liveCross({ active: true, side: 'below', level: 105 }, { coin: 'c', ratio: 1, asof: 0, at: 1_000_000 }, 'c', 200, 1_000_000 + A.WATCH_MAX_AGE + 1) === null
+    && A.liveCross({ active: true, side: 'below', level: 105 }, { coin: 'c', ratio: 1, asof: 0, at: 1_000_000 }, 'c', 200, 1_000_000 + A.WATCH_MAX_AGE) === 'above');
+
+  // deleted while its request was out: nothing fires
+  serve = held; A.addPriceAlert('GC=F', 105); await settle();
+  const g = A.peek().list[0]; g.side = 'below';
+  A.peek().list.splice(0, 1); // (the view's Delete replaces the list; either way the alert is gone)
+  gate(liveBars(200, now())); await settle(); await settle();
+  check('an alert removed while its request was out does not fire', said.length === 1 && g.active, said);
 }
 done('stream');

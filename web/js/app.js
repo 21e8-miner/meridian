@@ -10,6 +10,7 @@ import * as alerts from './alerts.js';
 import { loadCustomIndicators } from './studio.js';
 import { loadModels } from './lab.js';
 import { Stream, follows, applyTick } from './stream.js';
+import { earlyNote } from './calendar.js';
 
 const $ = (id) => document.getElementById(id);
 const mkInd = (id, params = {}) => ({ uid: uid(), id, params, tf: null, hidden: false, colors: {} });
@@ -152,7 +153,6 @@ function syncStream() {
 // ten minutes ago even when no bar of the session has been published yet.
 function wallNow(tz) { try { return Date.parse(new Date().toLocaleString('en-US', { timeZone: tz || 'America/New_York' }) + ' UTC') / 1000; } catch { return Date.now() / 1000; } }
 const span = (s) => (s < 90 ? `${Math.max(0, Math.round(s))} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`);
-const clock = (m) => `${((Math.floor(m / 60) + 11) % 12) + 1}:${String(m % 60).padStart(2, '0')} ${m < 720 ? 'am' : 'pm'}`;
 function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz)) {
   const n = b.t.length, intr = isIntraday(b.tf), lag = b.meta.asof ? nowUtc - b.meta.asof : NaN, barAge = nowWall - b.t[n - 1];
   const parts = [b.symbol];
@@ -179,7 +179,7 @@ function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz))
   }
   if (f && f.kind === 'native' && stream.connected) parts.push('streaming');
   if (!b.meta.open) parts.push(b.meta.holiday ? `market closed (${b.meta.holiday})` : 'market closed');
-  else if (b.meta.early) parts.push(`closes early today, ${clock(b.meta.early)} ET`);
+  else { const note = earlyNote(b.meta.early, Math.floor((((nowWall % 86400) + 86400) % 86400) / 60)); if (note) parts.push(note); }
   if (b.meta.snapshot) parts.push(`shared snapshot ${span(Math.max(0, nowUtc - b.meta.snapshot))} old`);
   parts.push(intr ? `latest bar ${fmtStamp(b.t[n - 1], true).replace(/^(\w+ \d+), \d+ /, '$1 ')} (${span(barAge)} ago)` : `latest bar ${fmtStamp(b.t[n - 1], false)}`);
   if (b.meta.open && lag > 120) parts.push(`feed runs ${span(lag)} behind`);
@@ -377,7 +377,8 @@ function renderWatchlist() {
   el.append(body);
 }
 async function refreshQuotes() {
-  const syms = wl.lists[wl.cur] || []; if (!syms.length) return;
+  const syms = wl.lists[wl.cur] || [];
+  if (!syms.length) { wl.follow.clear(); syncStream(); return; } // an empty list follows nothing
   try {
     const { bars } = await getBatch(syms, '1d', { limit: 30, maxAge: 55000, live: true });
     wl.follow.clear();

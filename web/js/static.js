@@ -22,7 +22,7 @@ const isCrypto = (s) => s.endsWith('-USD') || s.endsWith('-USDT');
 // ── time zones: seconds to add to a UTC time to get the wall clock there ──
 const offCache = new Map(), fmts = new Map();
 export function tzOffset(tz, utc) {
-  const day = Math.floor(utc / 86400), key = tz + '|' + day;
+  const key = tz + '|' + Math.floor(utc / 3600); // by the hour, not the day: a clock change happens inside a UTC day
   let off = offCache.get(key);
   if (off === undefined) {
     let f = fmts.get(tz);
@@ -79,6 +79,9 @@ export function sessionOpen(symbol, utc = Date.now() / 1000, lag = LAG_MIN) {
   if (wd >= 5 || usHoliday(day)) return false;
   return (lag ? 9 * 60 + 25 : 9 * 60 + 30) <= mins && mins <= usCloseMin(day) + lag;
 }
+// Seconds from a daily bar's time to its session's close (server.py: day_close_sec): the US calendar's
+// 16:00 or 13:00, or for a stock of another market that market's own close.
+export function dayClose(symbol, t) { const w = worldSession(symbol); return w ? w[2] * 60 : dayCloseSec(t); }
 // What the US calendar says about today for this instrument (server.py: market_day):
 // { holiday: name } when its market is shut for one, { early: closing minute } on a short day, else {}.
 export function marketDay(symbol, utc = Date.now() / 1000) {
@@ -186,7 +189,7 @@ export function spliceExt(data, ext, proxy, tf, coin, now) {
   const T = data.t;
   if (!T.length) return data;
   const k = T.length - 1, daily = tf === '1d', wall = wallFn(data.meta.tz);
-  const rthEnd = daily ? T[k] + dayCloseSec(T[k]) : T[k] + SEC[tf];
+  const rthEnd = daily ? T[k] + dayClose(data.symbol, T[k]) : T[k] + SEC[tf];
   const rows = [];
   for (let i = 0; i < ext.t.length; i++) if (ext.t[i] >= rthEnd) rows.push([ext.t[i], ext.o[i], ext.h[i], ext.l[i], ext.c[i], ext.v[i]]);
   const pw = proxy.map(([u, o, h, l, c]) => [wall(u), o, h, l, c]);
@@ -435,7 +438,7 @@ async function addLive(data, ix) {
       let ext = EMPTY, proxy = [];
       if (!coin && !(ix.by.get(symbol) || { tfs: [] }).tfs.includes('x1m')) return data; // no extended prints kept and nothing to project from
       try { ext = await loadFile('x1m', symbol); } catch { /* none in the snapshot */ }
-      const start = toUtc(data.t[data.t.length - 1] + (tf === '1d' ? dayCloseSec(data.t[data.t.length - 1]) : SEC[tf])) - 300;
+      const start = toUtc(data.t[data.t.length - 1] + (tf === '1d' ? dayClose(symbol, data.t[data.t.length - 1]) : SEC[tf])) - 300;
       if (coin && now - start <= MAX_PROXY_MINUTES * 60) { try { proxy = await proxyMinutes(coin, start); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
       return spliceExt(data, ext, proxy, tf, coin, now);
     }

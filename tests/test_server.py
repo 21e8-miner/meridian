@@ -99,6 +99,17 @@ check("futures: shut from the evening before through 18:00 on Christmas, New Yea
 check("futures: on the other holidays trading halts early until the evening (13:00 for index futures, 14:30 for the rest)",
       so("NQ=F", at(2026, 9, 6, 19, 0)) and so("NQ=F", at(2026, 9, 7, 12, 0)) and not so("NQ=F", at(2026, 9, 7, 13, 30), lag=0) and so("CL=F", at(2026, 9, 7, 13, 30), lag=0) and not so("CL=F", at(2026, 9, 7, 15, 0), lag=0)
       and so("NQ=F", at(2026, 9, 7, 18, 5)) and so("NQ=F", at(2026, 11, 26, 10, 0)) and not so("NQ=F", at(2026, 11, 26, 14, 0)) and so("NQ=F", at(2026, 11, 26, 19, 0)) and not so("NQ=F", at(2026, 11, 27, 14, 0)) and so("ES=F", at(2025, 1, 9, 14, 0)))
+check("futures: Treasury and currency futures halt with the index futures, energy and metals later",
+      not so("ZN=F", at(2026, 9, 7, 13, 30), lag=0) and not so("6E=F", at(2026, 9, 7, 13, 30), lag=0) and so("GC=F", at(2026, 9, 7, 13, 30), lag=0) and not so("ZB=F", at(2026, 12, 24, 13, 30), lag=0) and so("SI=F", at(2026, 12, 24, 13, 30), lag=0))
+check("futures: a Good Friday with the jobs report (the month's first Friday) trades until 09:15 for index, Treasury and currency futures; any other is shut",
+      so("NQ=F", at(2026, 4, 2, 20, 0)) and so("NQ=F", at(2026, 4, 3, 9, 0), lag=0) and not so("NQ=F", at(2026, 4, 3, 9, 20), lag=0) and not so("NQ=F", at(2026, 4, 3, 19, 0)) and so("ZN=F", at(2026, 4, 3, 8, 0))
+      and not so("NQ=F", at(2025, 4, 17, 20, 0)) and not so("NQ=F", at(2025, 4, 18, 9, 0)) and not so("GC=F", at(2026, 4, 3, 9, 0)) and server.market_day("NQ=F", at(2026, 4, 3, 8, 0)) == {"early": 555} and server.market_day("CL=F", at(2026, 4, 3, 8, 0)) == {"holiday": "Good Friday"}
+      and [y for y in range(2015, 2036) if server.futures_halt("ES=F", [d for d, n in server.us_holidays(y).items() if n == "Good Friday"][0]) == 555] == [2015, 2021, 2023, 2026, 2034])
+dec24 = int(datetime(2026, 12, 24, tzinfo=ZoneInfo("UTC")).timestamp())
+check("a daily bar's close: the US calendar for a US stock, the market's own close for a stock elsewhere",
+      server.day_close_sec(dec24, "SPY") == 13 * 3600 and server.day_close_sec(dec24) == 13 * 3600 and server.day_close_sec(dec24, "7203.T") == 930 * 60 and server.day_close_sec(dec24, "HSBA.L") == 990 * 60 and server.day_close_sec(dec24 - 86400, "SPY") == 16 * 3600)
+wall_ny = server._wall_fn("America/New_York"); u_before, u_after = int(datetime(2026, 3, 8, 5, 30, tzinfo=ZoneInfo("UTC")).timestamp()), int(datetime(2026, 3, 8, 8, 0, tzinfo=ZoneInfo("UTC")).timestamp())
+check("wall clock: right on both sides of a clock change inside one UTC day", wall_ny(u_before) == u_before - 18000 and wall_ny(u_after) == u_after - 14400)
 md = server.market_day
 check("market day: the holiday's name or the early close, for US stocks and futures only",
       md("SPY", at(2026, 12, 25, 10, 0)) == {"holiday": "Christmas"} and md("SPY", at(2026, 12, 24, 10, 0)) == {"early": 780} and md("NQ=F", at(2026, 12, 24, 10, 0)) == {"early": 795} and md("CL=F", at(2026, 9, 7, 10, 0)) == {"early": 870}
@@ -204,6 +215,33 @@ check("last close: Friday's from Monday morning and across the weekend", snap.la
 check("last close: today's from 16:00 on, yesterday's before", snap.last_close(ets(2026, 11, 16, 16, 0)) == ets(2026, 11, 16, 16, 0) and snap.last_close(ets(2026, 11, 17, 3, 0)) == ets(2026, 11, 16, 16, 0))
 check("last close: a holiday has none, and a short day's is 13:00", snap.last_close(ets(2026, 12, 25, 12, 0)) == ets(2026, 12, 24, 13, 0) and snap.last_close(ets(2026, 12, 24, 12, 0)) == ets(2026, 12, 23, 16, 0) and snap.last_close(ets(2026, 11, 27, 9, 0)) == ets(2026, 11, 25, 16, 0))
 check("stock session: not on a holiday, and over soon after 13:00 on a short day", not snap.stock_session(ets(2026, 12, 25, 10, 0)) and snap.stock_session(ets(2026, 12, 24, 12, 0)) and not snap.stock_session(ets(2026, 12, 24, 15, 0)) and snap.stock_session(ets(2026, 12, 23, 15, 0)))
+# what has traded overrules the clock: SPY's newest regular minute bar is from an earlier day
+day_of = lambda y, m, d: date(y, m, d).toordinal() - 719163
+check("session state: the newest SPY bar is today's, or unknown -> the clock and calendar stand",
+      snap.session_state(ets(2026, 11, 17, 11, 0), day_of(2026, 11, 17), True, 5.0) == (True, 5.0) and snap.session_state(ets(2026, 11, 17, 11, 0), None, True, 5.0) == (True, 5.0))
+check("session state: the newest SPY bar is from an earlier day -> not trading, and the last close is no later than that day's (overnight, a weekend, an unlisted closure, a short day)",
+      snap.session_state(ets(2026, 11, 17, 3, 0), day_of(2026, 11, 16), False, ets(2026, 11, 16, 16, 0)) == (False, ets(2026, 11, 16, 16, 0))
+      and snap.session_state(ets(2026, 11, 17, 11, 0), day_of(2026, 11, 16), True, ets(2026, 11, 16, 16, 0)) == (False, ets(2026, 11, 16, 16, 0))
+      and snap.session_state(ets(2026, 11, 18, 11, 0), day_of(2026, 11, 16), True, ets(2026, 11, 17, 16, 0)) == (False, ets(2026, 11, 16, 16, 0))
+      and snap.session_state(ets(2026, 12, 25, 0, 30), day_of(2026, 12, 24), False, ets(2026, 12, 24, 16, 0)) == (False, ets(2026, 12, 24, 13, 0)))
+# every name the Python sources use exists: a missing import in a path the tests do not run
+# (2ec3fc1 used `date` in the build without importing it, and every off-hours build crashed)
+import builtins, glob, symtable
+def undefined_names(path):
+    top = symtable.symtable(open(path).read(), path, "exec")
+    known = set(dir(builtins)) | {x.get_name() for x in top.get_symbols() if x.is_assigned() or x.is_imported() or x.is_namespace()}
+    bad = set()
+    def walk(t):
+        for x in t.get_symbols():
+            if x.is_referenced() and x.get_name() not in known and not x.get_name().startswith("__") and (t is top or x.is_global()):
+                bad.add(f"{os.path.basename(path)}:{x.get_name()}")
+        for c in t.get_children():
+            walk(c)
+    walk(top)
+    return bad
+root_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+undef = set().union(*(undefined_names(f) for f in sorted(glob.glob(os.path.join(root_dir, "*.py")) + glob.glob(os.path.join(root_dir, "tools", "*.py")) + glob.glob(os.path.join(root_dir, "tests", "*.py")))))
+check("no Python source uses a name it never defines or imports", not undef, sorted(undef))
 check("last close holds across a daylight-saving change", snap.last_close(ets(2026, 11, 2, 9, 0)) == ets(2026, 10, 30, 16, 0))
 check("stock session: 09:30 until the bars settle after the close, weekdays only", snap.stock_session(mon10) and not snap.stock_session(ets(2026, 11, 16, 9, 29)) and snap.stock_session(ets(2026, 11, 16, 16, 29)) and not snap.stock_session(ets(2026, 11, 16, 16, 30)) and not snap.stock_session(ets(2026, 11, 14, 11, 0)))
 inf = float("inf")
