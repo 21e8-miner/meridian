@@ -31,6 +31,11 @@ d = date(2015, 1, 1)
 while d < date(2036, 1, 1):
     n = d.toordinal() - 719163
     if server.us_holiday(d) or server.us_early_close(d) or d.day in (1, 15):
+        if n % 5 == 0 or d.month == 12:  # noon and 17:00, as New York wall time
+            for h_ in (12, 17):
+                u_ = datetime(d.year, d.month, d.day, h_, tzinfo=ET).timestamp()
+                lc_ = datetime.fromtimestamp(server.us_last_close(u_), ET)
+                add("usLastClose", [n * 86400 + h_ * 3600], (lc_.date().toordinal() - 719163) * 86400 + lc_.hour * 3600 + lc_.minute * 60)
         add("calendar", [n], [server.us_holiday(d), server.us_early_close(d), server.us_close_min(d), server.futures_halt("NQ=F", d), server.futures_halt("CL=F", d), server.day_close_sec(n * 86400), server.futures_halt("ZN=F", d), server.futures_halt("6E=F", d), server.futures_halt("mes=F", d),
                          server.day_close_sec(n * 86400, "SPY"), server.day_close_sec(n * 86400, "7203.T"), server.day_close_sec(n * 86400, "HSBA.L")])
     d += timedelta(days=1)

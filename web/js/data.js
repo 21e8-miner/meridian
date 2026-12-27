@@ -1,5 +1,6 @@
 // Price data: fetch + cache, derived timeframes, and causal higher-timeframe alignment.
 import { dayKey, weekKey, monthKey } from './ta.js';
+import { freshen, warm } from './coins.js';
 
 export const TFS = [
   { id: '1m', label: '1m', sec: 60, base: '1m' },
@@ -77,6 +78,7 @@ export function aggregate(base, tf) {
   const out = { symbol: base.symbol, tf, t: [], o: [], h: [], l: [], c: [], v: [], meta: base.meta, stale: base.stale };
   if (base.adjusted) out.adjusted = true;
   if (base.live) out.live = base.live;
+  if (base.gap) out.gap = true; // a series that does not reach the present must not follow trades (coins.js)
   let cur = null, j = -1;
   for (let i = 0; i < n; i++) {
     if (keys[i] !== cur) {
@@ -171,7 +173,7 @@ async function fetchJson(url) {
 }
 
 // live: true (default) asks for the freshest view - delayed futures filled in, stocks continued
-// past the close with extended-hours prints and estimates. live: false is exchange bars only, for
+// past the close with extended-hours prints and estimates, coins brought up to now from their exchange. live: false is exchange bars only, for
 // backtests and model training.
 export async function getBars(symbol, tf, { maxAge = 60000, adjusted = false, live = true } = {}) {
   symbol = symbol.toUpperCase();
@@ -180,8 +182,10 @@ export async function getBars(symbol, tf, { maxAge = 60000, adjusted = false, li
   if (hit && Date.now() - hit.at < maxAge) return view(hit.bars);
   let p = inflight.get(key);
   if (!p) {
+    if (live) warm(symbol); // a coin's newest minutes come from its exchange (coins.js)
     p = backend().then((be) => be.bars(symbol, base, live))
-      .then((d) => { const bars = wrap(d); cache.set(key, { at: Date.now(), bars }); return bars; })
+      .then((d) => (live ? freshen(wrap(d), TF[base].sec) : wrap(d)))
+      .then((bars) => { cache.set(key, { at: Date.now(), bars }); return bars; })
       .finally(() => inflight.delete(key));
     inflight.set(key, p);
   }
@@ -211,8 +215,14 @@ export async function getBatch(symbols, tf, { limit = 0, onProgress, maxAge = 60
     const chunk = need.slice(i, i + CH);
     try {
       const j = await (await backend()).batch(chunk, base, limit, live);
-      for (const [s, d] of Object.entries(j.bars)) {
-        const bars = wrap(d);
+      const got = await Promise.all(Object.entries(j.bars).map(async ([s, d]) => {
+        let bars = wrap(d);
+        // a coin's daily bars from before today (00:00 UTC): yesterday's real close, which today's
+        // change is against, comes from its exchange. If it cannot be read the row still has a price.
+        if (live && base === '1d' && bars.t.length && bars.t[bars.t.length - 1] + 86400 <= Date.now() / 1000) { bars = await freshen(bars, 86400); delete bars.gap; }
+        return [s, bars];
+      }));
+      for (const [s, bars] of got) {
         if (limit) trimCache.set(s + '|' + base + '|' + limit + lk, { at: Date.now(), bars }); else cache.set(s + '|' + base + (live ? '' : '|x'), { at: Date.now(), bars });
         out.set(s, derive(bars, tf));
       }

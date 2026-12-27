@@ -66,6 +66,14 @@ export function evalCond(c, bars) {
 const condTf = (c, baseTf) => (c.tf && TF[c.tf] && TF[c.tf].rank > TF[baseTf].rank ? c.tf : baseTf);
 export function requiredTfs(rs, baseTf) { const s = new Set([baseTf]); for (const c of rs.conds) s.add(condTf(c, baseTf)); return [...s]; }
 
+/** Does a rule set read volume, directly or through any indicator? Found by watching it run. */
+export function usesVolume(rs, base, byTf) {
+  let seen = false;
+  const spy = (b) => new Proxy(b, { get: (o, k) => { if (k === 'v') seen = true; return o[k]; } });
+  evalRuleset(rs, spy(base), new Map([...byTf].map(([tf, b]) => [tf, spy(b)])));
+  return seen;
+}
+
 /** Evaluate a ruleset on `base` bars. `byTf` maps timeframe id -> bars of the same symbol. */
 export function evalRuleset(rs, base, byTf) {
   const n = base.t.length, per = [];

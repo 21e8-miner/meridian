@@ -29,7 +29,8 @@ npm test
 | `tests/formula.mjs` | rules as text: round trips, alternate spellings, error messages |
 | `tests/lab.mjs` | model lab: split, embargo, no output on training bars |
 | `tests/markets.mjs` | Markets view: period changes by calendar (holidays, month ends, year to date), breadth, treemap layout (areas, bounds, no overlap), tile colors |
-| `tests/stream.mjs` | streamed trades: which charts follow which market, how a trade moves an estimate (ratio, poll time, bar bounds, daily sessions untouched), new bars from pushed candles, subscriptions and reconnects against a stand-in socket |
+| `tests/coins.mjs` | coins live from Coinbase and Kraken: which pair, joining their candles and trades to a polled or snapshot series, a source that does not answer, the sockets' messages |
+| `tests/stream.mjs` | streamed trades: which charts follow which market, how a trade moves an estimate (ratio, poll time, bar bounds, daily sessions untouched), trades arriving ahead of their candle, new bars from both, subscriptions and reconnects against a stand-in socket |
 | `tests/parity.mjs` | the browser port of the live fill and of the market summary rows gives the same results as the Python (cases written by `tests/make_parity.py`) |
 | `tests/calendar.mjs` | the page's US calendar: holidays, short days, futures halts, the Good Friday jobs-report session, a foreign stock's own close, time-zone offsets across a clock change |
 | `tests/test_server.py` | provider parsing: null rows, stub bars, wall-clock times, duplicate sessions, adjusted closes; market sessions; the live fill (projection maths, agreement across timeframes, market hours); the shared-site build (which series are due, across closes, weekends, holidays and a clock change); the metrics (text format, histogram arithmetic, provider failure counting, the `/metrics` endpoint on a live local server) |
@@ -43,7 +44,7 @@ npm test
 | **Auto analysis** | Trendlines through swing pivots (with touch counts and break detection), support / resistance zones, Fibonacci retracement of the dominant swing, 20 candlestick patterns, chart patterns (double top / bottom, head & shoulders, triangles, wedges, channels, rectangle), open gaps. A side panel lists what was found plus a multi-timeframe trend table. |
 | **Scanner** | Filters on daily values (change over 1 day to 1 year, dollar and relative volume, RSI, distance from the 50 and 200 SMA and the 52-week range, ATR, gap), then conditions built by pointing and clicking or typed as text (`close > sma(200) and rsi(14) < 30 @1w`): indicator vs indicator or value, crosses, candlestick patterns, auto-analysis signals, each on its own timeframe. Built-in lists or any watchlist. Ten presets. Results save to a watchlist or CSV. On the shared page the filters and the presets run on every symbol at once (below). |
 | **Strategy Tester** | Entry and exit rules from the same builder, long or short, stop / target / trailing stop / time exit, fees and slippage. Report with equity vs buy & hold, drawdown, a year-by-year table, trade list (CSV export), trades drawn on the chart. Dividends included by default. **Stress test** audits the 70 / 30 in-sample vs out-of-sample split, runs 1,000 deterministic Monte Carlo resamples (return & drawdown distributions, equity fan, block-bootstrap Sharpe 95% CI), and traces execution cost sensitivity to the exact breakeven friction. **Sweep a setting** runs a range of values for any number in the strategy and shows in-sample next to out-of-sample. Runs one symbol or a whole list. |
-| **Alerts & Bots** | Price-level alerts, alerts on a line you drew (right-click the chart), multi-factor rule alerts. Price and line alerts on a symbol with a live Hyperliquid market fire on the trade that crosses. Paper bots track a tested strategy forward from the moment of deployment. |
+| **Alerts & Bots** | Price-level alerts, alerts on a line you drew (right-click the chart), multi-factor rule alerts. Price and line alerts on a symbol with a live market (coins, futures with an estimate, `XYZ:`) fire on the trade that crosses. Paper bots track a tested strategy forward from the moment of deployment. |
 | **Indicator Studio** | Write indicators in JavaScript. Saved scripts work on charts and inside scan, strategy and alert conditions. |
 | **Model Lab** | Logistic regression or boosted stumps predicting "up more than X% in N bars" from indicator inputs. Fitted on the first 70% of history, scored on the last 30% with an embargo between them. A saved model becomes an indicator. |
 | **Seasonality** | Month-by-year return grid, per-month averages and hit rates, day-of-week returns. |
@@ -169,17 +170,60 @@ overnight or weekend estimate — and watchlist rows on one take every trade as 
 Hyperliquid's WebSocket (`web/js/stream.js`), on the local app and the shared page alike. A trade
 moves the newest bar by the same ratio the last poll used, so it shows what the next poll would; the
 polls (every 5 s for estimates) still re-anchor to the exchange and add the next bar. An `XYZ:`
-chart opens its next bar from the pushed candle as soon as the minute turns. The status line adds
+chart opens its next bar as soon as something trades in the new minute. Two feeds are read for each
+market: its trades, which set the price, and its 1-minute candles, which arrive about 0.14 s later
+(median) and complete the bar (volume, exact range). The status line adds
 "streaming" while the line is up. If it drops, it reconnects with growing waits and the polls carry
 on as before.
 
-Price and drawn-line alerts on a future with a live estimate or on an `XYZ:` market are checked on
+Stocks, ETFs, indexes and currencies follow their own prints, pushed by Yahoo's quote feed (the
+same line serves the coins no exchange here lists). In the regular session a print moves the newest
+bar and opens the next intraday one; before and after it, a print replaces the extended-hours value,
+and where that was an estimate the estimate carries on from the print. Daily bars stay the regular
+session's. On the shared page this is the only thing newer than the last build for most symbols, so
+there it moves a watchlist row and today's daily bar, not the intraday bars in between. Futures are
+not on this feed: Yahoo's are ten minutes late. *Built on a weekend: the feed was verified on coins;
+stock prints have not been watched live yet.*
+
+Price and drawn-line alerts on a coin, a future with a live estimate or an `XYZ:` market are checked on
 every trade as well as once a minute, and say "live" when a trade set them off. An alert on a stock
-is not: a perpetual's trades are not prints of the stock. Its minute check reads the session's close
+is checked on its own prints during the regular session, never on a perpetual's trades, which are not
+prints of the stock. Its minute check reads the session's close
 for a price alert, and for a line alert the bars of the chart the line was drawn on; outside regular
 hours on an intraday chart those include the estimate, and the alert says "an estimate" if it fires
 on one. If the minute check cannot be read (the server stopped, the network down), trades stop
 counting after about three minutes rather than being judged against an old level.
+
+### Coins
+
+Yahoo's coin prices are right but late: 5 to 20 s behind, then polled, and on the shared page as old
+as the last build. So a coin's chart, watchlist row and alerts follow the exchange itself
+(`web/js/coins.js`): every trade is pushed from Coinbase, or Kraken for coins Coinbase does not list,
+within about 0.05 s, and the bars between the last polled one and now are read from the same
+exchange's candles. History stays Yahoo's; the two agree to a few hundredths of a percent. Bars added
+from an exchange carry no volume, because one exchange's is not comparable with Yahoo's total, until
+the poll (on the shared page, the next build) replaces them, so a rule alert that uses volume reads
+only Yahoo's bars. Scans and backtests do not use any of this. The status line says "live from
+Coinbase".
+
+`tools/coin_feeds.py --write` makes the list of pairs. Different coins share tickers, so a pair is used
+only if its price is within 1% of Yahoo's for the symbol and it trades enough. Coins without such a
+pair (about a quarter of the list, mostly small or listed elsewhere) take Yahoo's quotes as they are
+pushed instead of waiting for the poll: still a few seconds behind the trade, and for the quietest
+coins a minute or more apart. The browser connects to Coinbase, Kraken and Yahoo directly, without
+an account, only while something on screen or an alert follows a market there.
+
+### How fast the data arrives
+
+A chart needs up to three requests: its own bars, the extended-hours (or 1-minute) bars, and the
+live market. They are made at the same time, so the chart waits for the slowest and not for the sum
+(`warm` in `server.py` and `web/js/static.js`). The local server keeps its connections to the
+providers open and asks for compressed answers. A daily chart or a watchlist row outside market
+hours reads two short stretches of the live market, around the last real print and the newest
+minutes (`proxy_ends`), instead of every minute between; the price is the same, and a weekend's
+watchlist stays inside Hyperliquid's limit (1,200 units a minute; a request costs 20 plus a charge
+for the number of candles). If it does refuse, it is asked once more after a second and a half, and
+minutes read in the last two minutes stand in.
 
 ## The shared page
 
@@ -346,6 +390,7 @@ web/js/chart.js      canvas chart
 web/js/data.js       fetch, cache, derived timeframes, higher-timeframe alignment
 metrics.py           Prometheus metrics registry and text format    monitoring/  scrape config, alert rules
 web/js/static.js     data backend for the shared page: snapshot + live fill in the browser
+web/js/coins.js      coins brought up to now from their exchange; coinfeeds.js is the list of pairs (tools/coin_feeds.py)
 web/js/stream.js     trades pushed from Hyperliquid (WebSocket) onto charts and the watchlist
 web/js/calendar.js   US market holidays and 13:00 closes, by rule (the page's copy of server.py's)
 tools/proxy_check.py measures whether a Hyperliquid market is a good live proxy for a future or stock

@@ -374,39 +374,180 @@ try: c.inc(x="a", y="b"); bad = False
 except ValueError: bad = True
 check("metrics: counters refuse to go down and refuse unknown labels", neg and bad)
 # provider outcomes, with the network faked
-real = urllib.request.urlopen
+real = server._request
 def fake(exc):
     def f(*a, **k): raise exc
     return f
 before = dict(server.M_UP.values)
 for exc in (urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 429, "Too Many", {}, io.BytesIO(b"")), TimeoutError("timed out"), urllib.error.URLError("no route")):
-    urllib.request.urlopen = fake(exc)
+    server._request = fake(exc)
     try: server._http_json("https://query1.finance.yahoo.com/v8/finance/chart/X")
     except Exception: pass
-urllib.request.urlopen = real
+server._request = real
 grew = {k: server.M_UP.values.get(k, 0) - before.get(k, 0) for k in server.M_UP.values}
 check("metrics: provider failures are counted by kind and the error still reaches the caller", grew.get(("yahoo", "throttled")) == 1 and grew.get(("yahoo", "timeout")) == 1 and grew.get(("yahoo", "network_error")) == 1, str(grew))
 # the provider's own "no data" answers (an error status with a JSON document) are answers, not failures
 before = dict(server.M_UP.values)
 nodata = lambda: urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 404, "Not Found", {}, io.BytesIO(json.dumps({"chart": {"result": None, "error": {"code": "Not Found", "description": "No data found, symbol may be delisted"}}}).encode()))
-urllib.request.urlopen = fake(nodata()); msg404 = ""
+server._request = fake(nodata()); msg404 = ""
 try: server._fetch_yahoo("GONE", "1d")
 except Exception as e: msg404 = str(e)
-urllib.request.urlopen = fake(urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 502, "Bad Gateway", {}, io.BytesIO(b"<html>bad gateway</html>"))); msg502 = ""
+server._request = fake(urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 502, "Bad Gateway", {}, io.BytesIO(b"<html>bad gateway</html>"))); msg502 = ""
 try: server._fetch_yahoo("X", "1d")
 except Exception as e: msg502 = str(e)
-urllib.request.urlopen = real
+server._request = real
 grew = {k: server.M_UP.values.get(k, 0) - before.get(k, 0) for k in server.M_UP.values}
-urllib.request.urlopen = fake(urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 503, "Unavailable", {}, io.BytesIO(json.dumps({"chart": {"result": None, "error": {"code": "Internal Server Error"}}}).encode())))
+server._request = fake(urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 503, "Unavailable", {}, io.BytesIO(json.dumps({"chart": {"result": None, "error": {"code": "Internal Server Error"}}}).encode())))
 try: server._fetch_yahoo("X", "1d")
 except Exception: pass
-urllib.request.urlopen = fake(urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 401, "Unauthorized", {}, io.BytesIO(json.dumps({"finance": {"error": {"code": "Unauthorized"}}}).encode()))); msg401 = ""
+server._request = fake(urllib.error.HTTPError("https://query1.finance.yahoo.com/x", 401, "Unauthorized", {}, io.BytesIO(json.dumps({"finance": {"error": {"code": "Unauthorized"}}}).encode()))); msg401 = ""
 try: server._fetch_yahoo("X", "1d")
 except Exception as e: msg401 = str(e)
-urllib.request.urlopen = real
+server._request = real
 grew = {k: server.M_UP.values.get(k, 0) - before.get(k, 0) for k in server.M_UP.values}
 check("metrics: a 'no such symbol' answer counts as no_data and its message reaches the caller; a server error is an http_error even with a chart body; a non-chart document is an error",
       grew.get(("yahoo", "no_data")) == 1 and grew.get(("yahoo", "http_error")) == 3 and "delisted" in msg404 and msg502 == "HTTP 502 from data provider" and msg401 == "HTTP 401 from data provider", str((grew, msg404, msg502, msg401)))
+# ── connections to the providers ──
+import gzip as gz_, http.client as hc_
+class FakeConn:
+    made, script = [], []
+    def __init__(self, host, timeout=None): self.n = 0; self.closed = False; FakeConn.made.append(self)
+    def request(self, method, target, body, headers): self.n += 1; self.asked = (method, target, body, headers)
+    def getresponse(self):
+        step = FakeConn.script.pop(0)
+        if isinstance(step, Exception): raise step
+        status, raw, enc, close = step
+        class R:
+            will_close, headers, reason = close, {}, "x"
+            def read(self): return raw
+            def getheader(self, k): return enc if k == "Content-Encoding" else None
+        R.status = status
+        return R()
+    def close(self): self.closed = True
+real_conn, real_px, real_open = hc_.HTTPSConnection, urllib.request.getproxies, urllib.request.urlopen
+hc_.HTTPSConnection, urllib.request.getproxies = FakeConn, lambda: {}
+server._conns.clear()
+ask_ = lambda body=None: server._request("https://h.test/a?b=1", body, {"X": "y"})
+OK_ = (200, b"plain", None, False)
+try:
+    FakeConn.script[:] = [(200, gz_.compress(b"packed"), "gzip", False), OK_]
+    r1_, r2_ = ask_(), ask_(b"q")
+    check("providers: answers are asked for compressed and unpacked; the connection is used again",
+          (r1_, r2_) == (b"packed", b"plain") and len(FakeConn.made) == 1 and FakeConn.made[0].asked[:3] == ("POST", "/a?b=1", b"q") and FakeConn.made[0].asked[3] == {"X": "y", "Accept-Encoding": "gzip"})
+    FakeConn.script[:] = [hc_.RemoteDisconnected("gone"), OK_]
+    check("providers: a kept connection the far end closed is replaced, unseen", ask_() == b"plain" and len(FakeConn.made) == 2 and FakeConn.made[0].closed)
+    import ssl as ssl_
+    FakeConn.script[:] = [ssl_.SSLError("[SYS] unknown error"), OK_]
+    check("providers: ... also when Python reports it as an SSL error", ask_() == b"plain" and len(FakeConn.made) == 3)
+    FakeConn.script[:] = [TimeoutError("timed out")]
+    try: ask_(); got_ = "answered"
+    except TimeoutError: got_ = "timeout"
+    FakeConn.script[:] = [hc_.RemoteDisconnected("gone")]
+    try: ask_(); got2_ = "answered"
+    except hc_.RemoteDisconnected: got2_ = "refused"
+    check("providers: a timeout is not asked again, nor is a refusal on a new connection; neither connection is kept", (got_, got2_) == ("timeout", "refused") and not server._conns["h.test"] and len(FakeConn.made) == 4)
+    FakeConn.script[:] = [(404, gz_.compress(b'{"chart":{}}'), "gzip", False), OK_]
+    try: ask_(); doc_ = None
+    except urllib.error.HTTPError as e: doc_ = (e.code, e.read())
+    check("providers: an error status raises with its unpacked document, and the connection stays usable", doc_ == (404, b'{"chart":{}}') and ask_() == b"plain" and len(FakeConn.made) == 5)
+    server._conns["h.test"] = [(c_, t_ - server.KEEP_IDLE - 1) for c_, t_ in server._conns["h.test"]]
+    FakeConn.script[:] = [(200, b"last", None, True)]
+    check("providers: a connection idle too long is not tried, and one the provider closes is not kept", ask_() == b"last" and FakeConn.made[4].closed and len(FakeConn.made) == 6 and not server._conns["h.test"])
+    urllib.request.getproxies = lambda: {"https": "http://p"}
+    urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(b"via proxy")
+    check("providers: behind a proxy urllib does the asking", ask_() == b"via proxy" and len(FakeConn.made) == 6)
+finally:
+    hc_.HTTPSConnection, urllib.request.getproxies, urllib.request.urlopen = real_conn, real_px, real_open
+    server._conns.clear()
+# ── how much of the live market is read, and how often ──
+import random
+real_hl, asks_ = server._hl_candles, []
+now_ = int(time.time()); walk_, px_ = {}, 100.0
+rnd_ = random.Random(7)
+for t_ in range((now_ // 60 - 4200) * 60, now_ + 1, 60):
+    px_ *= 1 + rnd_.gauss(0, 4e-4); walk_[t_] = px_
+def hl_fake(coin, interval, a, b):
+    asks_.append((coin, a, b)); time.sleep(0.02)
+    return [{"t": t * 1000, "o": p, "h": p, "l": p, "c": p} for t, p in walk_.items() if a <= t <= b][:5000]
+server._hl_candles = hl_fake
+try:
+    from concurrent.futures import ThreadPoolExecutor as TP_
+    with TP_(6) as e_: got_ = list(e_.map(lambda _: server.proxy_minutes("xyz:SHARED", now_ - 7200), range(6)))
+    check("one download however many charts need a market at once", len(asks_) == 1 and all(g_ == got_[0] for g_ in got_), str(len(asks_)))
+    # a daily bar's price over a weekend: from the two ends, the same as from the whole path
+    wall_ = server._wall_fn("America/New_York"); same_ = []
+    for back_ in (62 * 3600, 30 * 3600, 5 * 3600):
+        last_ = (now_ - back_) // 60 * 60; w_ = wall_(last_)
+        day_ = {"symbol": "NVDA", "tf": "1d", "t": [w_ - 20 * 3600], "o": [1], "h": [1], "l": [1], "c": [99.0], "v": [1], "meta": {"tz": "America/New_York", "type": "EQUITY"}, "fetched": 0}
+        ext_ = {k: [v_] for k, v_ in zip("tohlcv", (w_ - 60, 100, 100, 100, 100.0, 5))}
+        server._proxy_ends.clear(); asks_.clear()
+        ends_ = server.proxy_ends("xyz:ENDS", last_); n_ = len(asks_)
+        whole_ = [server._hl_row(c) for c in hl_fake("x", "1m", last_ - 600, now_ + 60)]
+        a_, b_ = (server.splice_ext(day_, ext_, p_, "1d", "xyz:ENDS", now_)["live"] for p_ in (ends_, whole_))
+        same_.append(a_ == b_ and a_["isEst"] and "ratio" in a_ and n_ == 2 and len(ends_) < 60 < len(whole_))
+    check("a daily chart's live price from the two ends of the path equals the one from all of it", all(same_), str(same_))
+    n_ = len(asks_); server.proxy_ends("xyz:ENDS", last_)
+    check("... and the ends are kept for the next caller", len(asks_) == n_)
+    asks_.clear(); server.proxy_ends("xyz:NEAR", now_ - 1200)
+    check("a recent print: one request for the whole path", [round(a - now_, -1) for _, a, _ in asks_] == [-1800], str(asks_))
+    asks_.clear(); held_ = {t: p for t, p in walk_.items() if t > now_ - 3600}
+    for t_ in held_: walk_.pop(t_)
+    r_ = server.proxy_ends("xyz:QUIET", now_ - 30 * 3600); walk_.update(held_)
+    check("nothing traded in the last half hour: the whole path is read", len(r_) > 1500)
+finally:
+    server._hl_candles = real_hl
+    for d_ in (server._proxy_cache, server._proxy_asked, server._proxy_ends):
+        for k_ in [k for k in d_ if str(k[0] if isinstance(k, tuple) else k) in ("xyz:SHARED", "xyz:ENDS", "xyz:NEAR", "xyz:QUIET")]: d_.pop(k_)
+# Hyperliquid over its allowance
+real_hj_, real_wait_ = server._http_json, server.HL_RETRY
+try:
+    server.HL_RETRY = 0; hits_ = []
+    err_ = lambda code: urllib.error.HTTPError("https://api.hyperliquid.xyz/info", code, "no", {}, io.BytesIO(b""))
+    def hj_(plan):
+        def f(u, p=None):
+            hits_.append(1); s_ = plan.pop(0) if plan else 429
+            if isinstance(s_, int): raise err_(s_)
+            return s_
+        hits_.clear(); server._http_json = f
+    def code_(fn):
+        try: return fn()
+        except urllib.error.HTTPError as e: return e.code
+    hj_([429, [{"t": 60000, "o": 1, "h": 1, "l": 1, "c": 1}]]); a_ = len(server._hl_candles("xyz:T", "1m", 0, 60)), len(hits_)
+    hj_([429, 429]); b_ = code_(lambda: server._hl_candles("xyz:T", "1m", 0, 60)), len(hits_)
+    hj_([500]); c_ = code_(lambda: server._hl_candles("xyz:T", "1m", 0, 60)), len(hits_)
+    check("Hyperliquid throttling: asked once more, and only for that", (a_, b_, c_) == ((1, 2), (429, 2), (500, 1)), str((a_, b_, c_)))
+    server._proxy_failed.clear(); hj_([]); server.HL_RETRY = 0.05
+    from concurrent.futures import ThreadPoolExecutor as TP2_
+    with TP2_(6) as e_: many_ = list(e_.map(lambda _: code_(lambda: server.proxy_minutes("xyz:T", 10)), range(6)))
+    one_ = len(hits_); server._proxy_failed["xyz:T"] = (time.time() - server.HL_PAUSE - 1, server._proxy_failed["xyz:T"][1]); code_(lambda: server.proxy_minutes("xyz:T", 10))
+    check("... a failed read is made once for every chart that wanted it, and again after a pause", many_ == [429] * 6 and one_ == 2 and len(hits_) == 4, str((many_, one_, len(hits_))))
+    server.HL_RETRY = 0; server._proxy_failed.clear()
+    row_ = [(int(time.time()) - 60, 1.0, 1.0, 1.0, 1.0)]; res_ = []
+    for age_ in (60, 300):
+        server._proxy_cache["xyz:T"] = (time.time() - age_, 0, row_); server._proxy_ends[("xyz:T", "tail")] = (time.time() - age_, row_)
+        server._proxy_failed.clear(); hj_([]); res_ += [code_(lambda: server.proxy_minutes("xyz:T", 10)), code_(lambda: server.proxy_tail("xyz:T"))]
+    check("... and still refused: minutes read in the last two minutes stand in, older ones do not", res_ == [row_, row_, 429, 429], str(res_))
+finally:
+    server._http_json, server.HL_RETRY = real_hj_, real_wait_
+    server._proxy_failed.clear(); server._proxy_cache.pop("xyz:T", None); server._proxy_asked.pop("xyz:T", None); server._proxy_ends.pop(("xyz:T", "tail"), None)
+# warm asks for what add_live will, and nothing else
+class Side_:
+    def __init__(self): self.jobs = []
+    def submit(self, f, fn, *a): self.jobs.append((fn.__name__, a[0]))
+real_side, real_open_ = server._side, server.session_open
+try:
+    real_ext_, server.extended_hours = server.extended_hours, lambda *a: False
+    def warmed(sym, tf, is_open):
+        server._side, server.session_open = Side_(), lambda *a, **k: is_open
+        server.warm(sym, tf); return sorted(server._side.jobs)
+    check("warm: a shut stock's extended prints and proxy, a trading future's minutes and proxy, otherwise nothing",
+          warmed("nvda", "5m", False) == [("get_bars", "NVDA"), ("proxy_minutes", "xyz:NVDA")] and warmed("NVDA", "1d", False) == [("get_bars", "NVDA"), ("proxy_tail", "xyz:NVDA")] and warmed("NVDA", "5m", True) == []
+          and warmed("NQ=F", "5m", True) == [("get_bars", "NQ=F"), ("proxy_minutes", "xyz:XYZ100")] and warmed("NQ=F", "1m", True) == [("proxy_minutes", "xyz:XYZ100")] and warmed("NQ=F", "5m", False) == [] and warmed("KO", "5m", False) == [])
+finally:
+    server._side, server.session_open, server.extended_hours = real_side, real_open_, real_ext_
+lc_ = lambda *a: datetime.fromtimestamp(server.us_last_close(at(*a).timestamp()), server.ET).strftime("%m-%d %H:%M")
+check("last close: over a holiday weekend after a short day, on the day itself, and across a clock change",
+      lc_(2026, 12, 26, 12, 0) == "12-24 13:00" and lc_(2026, 12, 23, 15, 59) == "12-22 16:00" and lc_(2026, 12, 23, 16, 0) == "12-23 16:00" and lc_(2026, 3, 8, 12, 0) == "03-06 16:00", lc_(2026, 12, 26, 12, 0))
 # the proxy gauge shows only proxies read lately
 server._proxy_cache["xyz:OLD"] = (time.time() - 3600, 0, [[time.time() - 3600, 1, 1, 1, 1]]); server._proxy_asked["xyz:OLD"] = time.time() - 3600
 server._proxy_cache["xyz:DEAD"] = (time.time() - 3600, 0, [[time.time() - 3600, 1, 1, 1, 1]]); server._proxy_asked["xyz:DEAD"] = time.time() - 15

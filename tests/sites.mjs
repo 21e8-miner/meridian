@@ -52,7 +52,7 @@ function world() {
     extra: [],
   };
   const cat = (site) => site === w.main
-    ? { gz: 1, shards: [{ base: DSITE }], symbols: [{ symbol: 'SPY', tfs: ['1d'], tier: 1 }, { symbol: 'AAL', tfs: ['1h'], tier: 3 }, ...w.extra.map((s) => ({ symbol: s, tfs: ['1d'], tier: 2 }))], file: Object.fromEntries(['SPY', 'AAL', ...w.extra].map((s) => [s, s])) }
+    ? { gz: 1, live: {}, stocks: {}, shards: [{ base: DSITE }], symbols: [{ symbol: 'SPY', tfs: ['1d'], tier: 1 }, { symbol: 'AAL', tfs: ['1h'], tier: 3 }, ...w.extra.map((s) => ({ symbol: s, tfs: ['1d'], tier: 2 }))], file: Object.fromEntries(['SPY', 'AAL', ...w.extra].map((s) => [s, s])) }
     : { gz: 1, symbols: [{ symbol: 'AAL', tfs: ['5m', '1d'], tier: 3 }], file: { AAL: 'AAL' } };
   const json = (v) => ({ ok: true, status: 200, json: async () => v, arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(v)).buffer });
   const miss = (status = 404) => ({ ok: false, status, json: async () => { throw new Error('no body'); }, arrayBuffer: async () => new ArrayBuffer(0) });
@@ -102,6 +102,8 @@ try {
     const warn = console.warn; console.warn = () => {};
     const S = await import('../web/js/static.js?scenario=down');
     await S.init();
+    { const mine = await S.bars('SPY', '1d', true); mine.c[mine.c.length - 1] = 999; mine.t.push(mine.t[mine.t.length - 1] + 86400); mine.c.push(999);
+      check('a chart\'s series is its own: what pushed quotes write into it never reaches the kept file', (await S.bars('SPY', '1d', false)).c.join() === '1,2,3' && (await S.bars('SPY', '1d', true)).c.join() === '1,2,3'); }
     let err = null; try { await S.bars('AAL', '1d', false); } catch (e) { err = e; }
     check('data site down: everything on the main site still works', (await S.bars('SPY', '1d', false)).c.join() === '1,2,3' && S.tfs('AAL').join() === '1h' && (await S.bars('AAL', '1h', false)).c.join() === '7,8');
     check('data site down: a timeframe kept there is refused with the real reason, not "this symbol only has ..."', err && err.code === 'down' && /second site that cannot be read/.test(err.message));

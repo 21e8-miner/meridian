@@ -1,11 +1,12 @@
 // Alerts (price level, drawn line, rule set) and paper bots. Checked once a minute while the app is open;
-// price and line alerts on a symbol that follows a Hyperliquid market are also checked on every trade.
+// price and line alerts on a symbol that follows a live market (a coin's exchange, or Hyperliquid) are also checked on every trade.
 import { h, add, clear, store, bus, toast, uid, fmtPrice, fmtStamp, fmtPct } from './util.js';
 import { getBars, tfLabel, TFS, isIntraday } from './data.js';
-import { ruleBuilder, evalRuleset, requiredTfs, describeRuleset, newRuleset, cmp, ind, num } from './conditions.js';
+import { ruleBuilder, evalRuleset, requiredTfs, usesVolume, describeRuleset, newRuleset, cmp, ind, num } from './conditions.js';
 import { prepare, simulate } from './sim.js';
 import { api } from './api.js';
-import { follows } from './stream.js';
+import { follows, prints, REGULAR } from './stream.js';
+import { feedOf } from './coins.js';
 
 let list = store.get('alerts', []), bots = store.get('bots', []), log = store.get('alertlog', []), unseen = store.get('alerts.unseen', 0);
 let root = null, timer = null, busy = false, again = false;
@@ -33,32 +34,40 @@ export function addRuleAlert(symbol, tf, rs, repeat) { list.unshift({ id: uid(),
 export function addBot(b) { bots.unshift({ id: uid(), active: true, seen: 0, created: Date.now(), ...b }); persist(); tick(); }
 
 // ── checked on every trade ──
-// A price or line alert whose symbol follows a live Hyperliquid market (a future's live estimate, an
+// A price or line alert whose symbol follows a live market (a coin, a future's live estimate, an
 // XYZ: chart) need not wait for the minute: `watch` keeps, per alert, the market and ratio its last
 // check found, and when it found them. A stock's overnight estimate is left out: trades of a
 // perpetual are not prints of the stock. (The minute check is another matter: a price alert reads the
 // session's close there, a line alert the bars of the chart it was drawn on, estimates included,
 // and says so when it fires on one.)
+const STALE_SIDE = 120, waiting = new Map(); // seconds; alert id -> when it began waiting for a quote to take its side from
 const watch = new Map(); // alert id -> { coin, ratio, asof, at }
 // A watch is only as good as its last check: the ratio and a sloping line's level go stale. Past
 // this age (the minute check has failed three times running) trades stop counting.
 export const WATCH_MAX_AGE = 200000;
 export function watchFor(bars, nowMs = Date.now()) {
   const f = follows(bars);
+  // a stock, index or currency in its regular session, on real bars: its own prints, pushed by Yahoo
+  if (!f && !bars.live && bars.meta && bars.meta.open && prints(bars)) return { coin: prints(bars), ratio: 1, asof: bars.meta.asof || 0, at: nowMs, regular: true };
   if (!f || f.kind === 'ext') return null;
   return { coin: f.coin, ratio: f.ratio, asof: bars.live ? bars.live.asof : (bars.meta && bars.meta.asof) || 0, at: nowMs };
 }
 // The side a trade puts the price on when that is a cross of alert `a`'s level, else null.
-export function liveCross(a, w, coin, px, atMs) {
+export function liveCross(a, w, coin, px, atMs, hours) {
+  if (w && w.regular && hours !== REGULAR) return null; // a pre-market or after-hours print is not the session's price
   if (!a.active || !a.side || !w || w.coin !== coin || !(px > 0) || !(a.level > 0) || atMs / 1000 <= w.asof || atMs - w.at > WATCH_MAX_AGE) return null;
   const side = px * w.ratio >= a.level ? 'above' : 'below';
   return side === a.side ? null : side;
 }
 export function streamCoins() { const out = new Set(); for (const a of list) { const w = a.active && watch.get(a.id); if (w) out.add(w.coin); } return out; }
-export function onTick(coin, px, atMs) {
+export function onTick(coin, px, atMs, candle) {
   let changed = false;
   for (const a of list) {
-    const w = watch.get(a.id), side = liveCross(a, w, coin, px, atMs);
+    const w = watch.get(a.id), hours = candle ? candle.hours : undefined;
+    if (a.active && !a.side && w && w.first && w.coin === coin && px > 0 && a.level > 0 && Date.now() - atMs < STALE_SIDE * 1000 && !(w.regular && hours !== REGULAR)) {
+      a.side = px * w.ratio >= a.level ? 'above' : 'below'; a.lastPx = px * w.ratio; w.first = false; waiting.delete(a.id); changed = true; continue;
+    }
+    const side = liveCross(a, w, coin, px, atMs, hours);
     if (!side) continue;
     a.lastPx = px * w.ratio; a.active = false; a.firedAt = Date.now(); changed = true;
     fire(`${a.symbol} crossed ${side} ${a.kind === 'line' ? 'your line at ' : ''}${fmtPrice(a.level)} (last ${fmtPrice(a.lastPx)}, live)`, a.symbol, a.tf);
@@ -99,10 +108,24 @@ export async function tick() {
           if ((w ? w.coin : null) !== (had ? had.coin : null)) changed = true; // the app follows a different set of markets
           const est = bars.live && bars.live.kind === 'ext' && bars.live.isEst ? `, an estimate via ${bars.live.src.split(':')[1]} perp` : '';
           if (a.side && side !== a.side) { fire(`${a.symbol} crossed ${side} ${a.kind === 'line' ? 'your line at ' : ''}${fmtPrice(level)} (last ${fmtPrice(px)}${a.kind === 'line' ? est : ''})`, a.symbol, a.tf); a.active = false; a.firedAt = Date.now(); changed = true; }
-          else if (!a.side) { a.side = side; changed = true; }
+          else if (!a.side) {
+            // bars far behind a market Yahoo pushes (the shared page's are as old as its build) cannot
+            // say which side the price is on now: the first fresh quote does, or these bars after 90 s without one
+            const now = Date.now(), stale = !!w && w.coin.startsWith('yh:') && now / 1000 - w.asof > STALE_SIDE;
+            if (stale && !waiting.has(a.id)) waiting.set(a.id, now);
+            if (stale && now - waiting.get(a.id) < 90000) w.first = true;
+            else { a.side = side; waiting.delete(a.id); changed = true; }
+          }
         } else {
-          const base = await io.getBars(a.symbol, a.tf, { maxAge: 50000 }), byTf = new Map([[a.tf, base]]);
-          for (const tf of requiredTfs(a.rs, a.tf)) if (!byTf.has(tf)) byTf.set(tf, await io.getBars(a.symbol, tf, { maxAge: 50000 }));
+          const read = async (o) => {
+            const m = new Map([[a.tf, await io.getBars(a.symbol, a.tf, { maxAge: 50000, ...o })]]);
+            for (const tf of requiredTfs(a.rs, a.tf)) if (!m.has(tf)) m.set(tf, await io.getBars(a.symbol, tf, { maxAge: 50000, ...o }));
+            return m;
+          };
+          let byTf = await read({});
+          // bars a coin's exchange added carry no volume: a rule about volume reads the polled ones only
+          if (feedOf(a.symbol) && usesVolume(a.rs, byTf.get(a.tf), byTf)) byTf = await read({ live: false });
+          const base = byTf.get(a.tf);
           if (!a.active || !list.includes(a)) continue;
           const n = base.t.length, hit = evalRuleset(a.rs, base, byTf).mask[n - 1];
           a.state = hit;
@@ -148,7 +171,7 @@ export function mount(el) {
 function drawForm() {
   clear(formEl);
   const notif = window.Notification ? Notification.permission : 'unsupported';
-  add(formEl, h('h2', null, 'Alerts & Bots'), h('p', { class: 'hint' }, 'Alerts and paper bots are checked once a minute while this app is open in a browser tab; a price or line alert on a symbol with a live Hyperliquid market (a future with a live estimate, an XYZ: market) is checked on every trade. Right-click a chart to alert on a price or on a line you drew.'),
+  add(formEl, h('h2', null, 'Alerts & Bots'), h('p', { class: 'hint' }, 'Alerts and paper bots are checked once a minute while this app is open in a browser tab; a price or line alert on a symbol with a live market (most coins, a future with a live estimate, an XYZ: market) is checked on every trade. Right-click a chart to alert on a price or on a line you drew.'),
     h('h4', null, 'New alert'),
     h('div', { class: 'row' },
       h('label', { class: 'field' }, 'Symbol', h('input', { type: 'text', value: form.symbol, style: { width: '96px', textTransform: 'uppercase' }, onchange: (e) => (form.symbol = e.target.value.trim().toUpperCase()) })),

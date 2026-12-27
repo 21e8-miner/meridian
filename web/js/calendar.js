@@ -57,6 +57,14 @@ export const usCloseMin = (n) => (usEarlyClose(n) ? 13 * 60 : 16 * 60);
 // Seconds from a daily bar's time (midnight of its day, wall clock) to that session's close.
 export const dayCloseSec = (t) => usCloseMin(Math.floor(t / 86400)) * 60;
 
+// The most recent close of a US session at or before wall-clock second w (server.py: us_last_close).
+export function usLastClose(w) {
+  for (let n = Math.floor(w / 86400); ; n--) {
+    const c = n * 86400 + usCloseMin(n) * 60;
+    if (weekday(n) < 5 && !usHoliday(n) && c <= w) return c;
+  }
+}
+
 const FULL = ['Christmas', "New Year's Day", 'Good Friday'];
 const EARLY_HALT_FUTURES = ['ES', 'NQ', 'YM', 'RTY', 'MES', 'MNQ', 'MYM', 'M2K', 'NKD', // stock indexes
   'ZT', 'ZF', 'ZN', 'TN', 'ZB', 'UB',                                                    // Treasuries

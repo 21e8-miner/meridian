@@ -16,8 +16,12 @@ were UTC), so the client can use UTC date math everywhere. Daily bars sit at loc
 from __future__ import annotations
 
 import calendar
+import gzip
+import http.client
+import io
 import json
 import os
+import ssl
 import sys
 import threading
 import time
@@ -114,6 +118,7 @@ _mem: dict[tuple[str, str], tuple[float, dict]] = {}
 _locks: dict[tuple[str, str], threading.Lock] = {}
 _locks_guard = threading.Lock()
 _pool = ThreadPoolExecutor(max_workers=8)
+_side = ThreadPoolExecutor(max_workers=8)  # what a chart will need besides its own bars (warm); its jobs never wait on another job
 
 
 def _is_crypto(symbol: str) -> bool:
@@ -224,6 +229,21 @@ def us_early_close(d: date) -> bool:
 def us_close_min(d: date) -> int:
     """The regular session's closing minute of the day in New York."""
     return 13 * 60 if us_early_close(d) else 16 * 60
+
+
+def us_last_close(now: float) -> float:
+    """The most recent close of a US stock session at or before `now` (16:00 New York time, 13:00
+    on a short day; weekends and holidays have none), as UTC seconds."""
+    d = datetime.fromtimestamp(now, ET)
+    day = d.date()
+    while True:
+        if day.weekday() < 5 and not us_holiday(day):
+            m = us_close_min(day)
+            # built from the calendar date so a daylight-saving change in between cannot shift the hour
+            c = datetime(day.year, day.month, day.day, m // 60, m % 60, tzinfo=ET)
+            if c <= d:
+                return c.timestamp()
+        day -= timedelta(days=1)
 
 
 def day_close_sec(t: int, symbol: str | None = None) -> int:
@@ -340,17 +360,64 @@ def _provider(url: str) -> str:
     return "yahoo" if host.endswith("yahoo.com") else "hyperliquid" if host.endswith("hyperliquid.xyz") else "other"
 
 
+# Connections to the providers are kept open between requests, and answers asked for compressed:
+# measured 2026-12-26, a 427 KB Yahoo answer took 0.06 s that way against 0.19 s on a new connection
+# uncompressed; Hyperliquid (which does not compress) 0.18 s against 0.25 s for a small one.
+KEEP_IDLE = 45.0  # seconds; an older idle connection is dropped rather than tried
+_conns: dict[str, list] = {}
+_conns_guard = threading.Lock()
+
+
+def _request(url: str, body: bytes | None, headers: dict) -> bytes:
+    """The body of a provider's answer; raises urllib's HTTPError for an error status, as urlopen does."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or urllib.request.getproxies():  # behind a proxy: let urllib find its way
+        with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=TIMEOUT) as r:
+            return r.read()
+    target = u.path + ("?" + u.query if u.query else "")
+    while True:
+        with _conns_guard:
+            idle = _conns.setdefault(u.netloc, [])
+            conn, at = idle.pop() if idle else (None, 0.0)
+        reused = conn is not None
+        if reused and time.time() - at > KEEP_IDLE:
+            conn.close()
+            continue
+        conn = conn or http.client.HTTPSConnection(u.netloc, timeout=TIMEOUT)
+        try:
+            conn.request("POST" if body is not None else "GET", target, body, {**headers, "Accept-Encoding": "gzip"})
+            r = conn.getresponse()
+            raw = r.read()
+        except Exception as e:
+            conn.close()
+            # the far end closed a kept connection: ask again (every request here only reads)
+            if reused and isinstance(e, (http.client.RemoteDisconnected, ConnectionError, ssl.SSLError)):  # (SSLError: how Python 3.12 reports it)
+                continue
+            raise
+        if r.will_close:
+            conn.close()
+        else:
+            with _conns_guard:
+                _conns[u.netloc].append((conn, time.time()))
+        if r.status in (301, 302, 303, 307, 308):
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers), timeout=TIMEOUT) as r2:
+                return r2.read()
+        if (r.getheader("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        if r.status >= 400:
+            raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, io.BytesIO(raw))
+        return raw
+
+
 def _http_json(url: str, payload: dict | None = None):
     headers = {"User-Agent": UA, "Accept": "application/json"}
     body = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers)
     prov, t0, outcome = _provider(url), time.time(), "ok"
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return json.loads(r.read().decode("utf-8"))
+        return json.loads(_request(url, body, headers).decode("utf-8"))
     except urllib.error.HTTPError as e:
         outcome = "throttled" if e.code == 429 else "http_error"
         if e.code != 429:
@@ -537,7 +604,19 @@ def parse_chart(doc: dict, symbol: str, tf: str) -> dict:
 
 # ───────────────────────── Hyperliquid: live markets and the live fill ─────────────────────────
 def _hl_candles(coin: str, interval: str, start_s: int, end_s: int) -> list:
-    return _http_json(HL_INFO, {"type": "candleSnapshot", "req": {"coin": coin, "interval": interval, "startTime": int(start_s) * 1000, "endTime": int(end_s) * 1000}}) or []
+    ask = {"type": "candleSnapshot", "req": {"coin": coin, "interval": interval, "startTime": int(start_s) * 1000, "endTime": int(end_s) * 1000}}
+    try:
+        return _http_json(HL_INFO, ask) or []
+    except urllib.error.HTTPError as e:
+        if e.code != 429:
+            raise
+        time.sleep(HL_RETRY)  # over its allowance, which refills all the time: ask once more
+        return _http_json(HL_INFO, ask) or []
+
+
+HL_RETRY = 1.5     # seconds before asking a throttled Hyperliquid again
+HL_PAUSE = 5.0     # seconds a failed read speaks for everyone who wanted the same
+HL_KEEP = 120.0    # seconds: minutes read this recently stand in when it does not answer
 
 
 def parse_hl(candles: list, symbol: str, coin: str, tf: str, now: float | None = None) -> dict:
@@ -570,14 +649,98 @@ _proxy_cache: dict[str, tuple[float, int, list]] = {}
 _hl_names: tuple[float, list] = (0.0, [])
 
 
+_proxy_locks: dict[str, threading.Lock] = {}
+_proxy_ends: dict[tuple, tuple[float, list]] = {}  # (coin, which stretch) -> (when, rows): see proxy_ends
+
+
+def _hl_row(c: dict) -> tuple:
+    return (int(c["t"]) // 1000, float(c["o"]), float(c["h"]), float(c["l"]), float(c["c"]))
+
+
+def _proxy_lock(key: str) -> threading.Lock:
+    with _locks_guard:
+        return _proxy_locks.setdefault(key, threading.Lock())
+
+
+_proxy_failed: dict[str, tuple[float, Exception]] = {}
+
+
+def _hl_once(key: str, ask):
+    """ask(), unless the same read failed moments ago: then that failure again, at once. Callers hold
+    the lock of `key`, so without this each chart waiting for a market would repeat a failing read
+    (a 1.5 s retry, or a 12 s timeout) in turn, with its own bars ready all along."""
+    bad = _proxy_failed.get(key)
+    if bad and time.time() - bad[0] < HL_PAUSE:
+        raise bad[1].with_traceback(None)
+    try:
+        return ask()
+    except Exception as e:
+        if len(_proxy_failed) > 500:
+            _proxy_failed.clear()
+        _proxy_failed[key] = (time.time(), e)
+        raise
+
+
 def proxy_minutes(coin: str, start_s: int) -> list:
     """1-minute candles of a live market from start_s to now as (utc, o, h, l, c).
-    The history is kept and only its last few minutes are re-fetched (at most every 3 s)."""
+    The history is kept and only its last few minutes are re-fetched (at most every 3 s). Requests
+    for the same market wait for one another: QQQ, NQ and MNQ need one download, not three."""
     _proxy_asked[coin] = time.time()
+    with _proxy_lock(coin):
+        try:
+            return _hl_once(coin, lambda: _proxy_minutes(coin, start_s))
+        except Exception:
+            hit = _proxy_cache.get(coin)
+            if hit and hit[1] <= start_s and time.time() - hit[0] < HL_KEEP:
+                return hit[2]
+            raise
+
+
+def _stretch(coin: str, part, start: int, end: int, keep: float) -> list:
+    """One stretch of a live market's minutes, fetched once and kept for `keep` seconds."""
+    key = f"{coin}|{part}"
+    with _proxy_lock(key):
+        got = _proxy_ends.get((coin, part))
+        if not got or time.time() - got[0] >= keep:
+            try:
+                got = (time.time(), [_hl_row(c) for c in _hl_once(key, lambda: _hl_candles(coin, "1m", start, end))])
+            except Exception:
+                if got and time.time() - got[0] < HL_KEEP:
+                    return got[1]
+                raise
+            if len(_proxy_ends) > 500:
+                _proxy_ends.clear()
+            _proxy_ends[(coin, part)] = got
+        return got[1]
+
+
+def proxy_tail(coin: str) -> list:
+    now = int(time.time())
+    return _stretch(coin, "tail", now - 1800, now + 60, 3)
+
+
+def proxy_ends(coin: str, last_utc: int) -> list:
+    """The two stretches of a live market that a daily chart or a watchlist row needs: around the
+    last real print (`last_utc`), for the scale, and the newest minutes, for the price. The live
+    price is the same as from the whole path between them (tests/test_server.py), but a weekend's
+    path is thousands of candles, and Hyperliquid charts for them: 1,200 units a minute, 20 a
+    request plus 1 per 60 candles. Uses the whole path when it is already held or short."""
+    now, hit = time.time(), _proxy_cache.get(coin)
+    if now - last_utc < 90 * 60 or (hit and hit[1] <= last_utc - 600 and hit[2] and now - hit[2][-1][0] < 90 * 60):
+        return proxy_minutes(coin, last_utc - 600)
+    _proxy_asked[coin] = now
+    anchor = _stretch(coin, last_utc, last_utc - 600, last_utc + 60, 6 * 3600)
+    tail = proxy_tail(coin)
+    if not tail:  # nothing traded lately: the newest candle is further back
+        return proxy_minutes(coin, last_utc - 600)
+    return [r for r in anchor if r[0] < tail[0][0]] + tail
+
+
+def _proxy_minutes(coin: str, start_s: int) -> list:
     hit, now = _proxy_cache.get(coin), time.time()
     if hit and now - hit[0] < 3 and hit[1] <= start_s:
         return hit[2]
-    row = lambda c: (int(c["t"]) // 1000, float(c["o"]), float(c["h"]), float(c["l"]), float(c["c"]))
+    row = _hl_row
     if hit and hit[1] <= start_s and hit[2] and now - hit[2][-1][0] < 4000 * 60:
         fresh = [row(c) for c in _hl_candles(coin, "1m", hit[2][-1][0] - 180, int(now) + 60)]
         cut = fresh[0][0] if fresh else None
@@ -778,7 +941,8 @@ def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, no
         return data
     last_real = min(last_real, wall(now))  # a print in the minute still forming ends "now"
     live = {"kind": "ext", "src": coin if any(m[6] for m in mins) else None, "anchor": last_real, "anchorAge": int(wall(now) - last_real),
-            "asof": int(now), "price": _round(mins[-1][4]), "base": data["c"][k], "isEst": bool(mins[-1][6]), "partial": False}
+            "asof": int(now), "price": _round(mins[-1][4]), "base": data["c"][k], "isEst": bool(mins[-1][6]), "partial": False,
+            "read": int(ext.get("fetched") or now)}  # when the prints were read: the page re-applies a pushed print newer than that
     if mins[-1][6]:  # the scale of the newest estimate, so the page can move it with each live trade
         p = next((r for r in reversed(pw) if r[0] == mins[-1][0]), None)
         if p and p[4]:
@@ -819,7 +983,9 @@ def _add_live(data: dict) -> dict:
     try:
         now = time.time()
         wall = _wall_fn(data["meta"].get("tz"))
-        to_utc = lambda w: int(w - (wall(now) - now))
+        def to_utc(w):  # by the offset then, not now: the clocks may have changed over the weekend
+            u = int(w - (wall(now) - now))
+            return u + int(w - wall(u))
         coin = LIVE_PROXY.get(symbol)
         if coin:
             if not session_open(symbol, lag=0):
@@ -840,10 +1006,12 @@ def _add_live(data: dict) -> dict:
             ext = get_bars(symbol, "x1m")
             coin, proxy = STOCK_PROXY.get(symbol), []
             if coin:
-                start = to_utc(data["t"][-1] + (day_close_sec(data["t"][-1], symbol) if tf == "1d" else INTERVAL_SEC[tf])) - 300
+                end = data["t"][-1] + (day_close_sec(data["t"][-1], symbol) if tf == "1d" else INTERVAL_SEC[tf])
+                start = to_utc(end) - 300
                 if now - start <= MAX_PROXY_MINUTES * 60:
                     try:
-                        proxy = proxy_minutes(coin, start)
+                        # a daily bar only needs the newest price, scaled at the last real print
+                        proxy = proxy_ends(coin, to_utc(max([end] + [t + 60 for t in ext["t"][-1:]]))) if tf == "1d" else proxy_minutes(coin, start)
                     except Exception as e:
                         sys.stderr.write(f"proxy unavailable for {symbol}: {e}\n")
             return splice_ext(data, ext, proxy, tf, coin, now)
@@ -923,7 +1091,11 @@ def _collect():
     M_DISK_B.set(b)
     M_DISK_N.set(n)
     M_PROXY.clear()
-    for coin, (_, _, rows) in list(_proxy_cache.items()):
+    held = {c: rows for (c, part), (_, rows) in list(_proxy_ends.items()) if part == "tail"}
+    for coin, (_, _, rows) in list(_proxy_cache.items()):  # whichever copy is newer
+        if rows and (not held.get(coin) or rows[-1][0] >= held[coin][-1][0]):
+            held[coin] = rows
+    for coin, rows in held.items():
         # only proxies ASKED FOR in the last ten minutes: an entry nobody uses any more (a stock's
         # proxy once its regular session opens) would otherwise age for ever and trip the alert.
         # Asked, not fetched: if Hyperliquid stops answering, the gauge must keep growing.
@@ -1004,6 +1176,33 @@ def get_bars(symbol: str, tf: str) -> dict:
         except Exception:
             pass
         return data
+
+
+def warm(symbol: str, tf: str) -> None:
+    """Start fetching what add_live will need besides the symbol's own bars, so that a chart waits
+    for the slowest of its requests and not for their sum. add_live asks for the same things
+    and finds them done or under way (get_bars and proxy_minutes each fetch a thing once)."""
+    symbol = symbol.strip().upper()
+    now, stock, future = time.time(), STOCK_PROXY.get(symbol), LIVE_PROXY.get(symbol)
+    if tf not in TF or tf == "x1m" or not (stock or future):
+        return
+    shut = not session_open(symbol, lag=0)
+
+    def quietly(fn, *a):
+        try:
+            fn(*a)
+        except Exception:
+            pass  # add_live asks again and reports it
+    if stock and shut:
+        _side.submit(quietly, get_bars, symbol, "x1m")
+        if tf != "1d":
+            _side.submit(quietly, proxy_minutes, stock, int(us_last_close(now)) - 2 * 3600)  # before the last bar of any timeframe
+        elif not extended_hours() and stock not in _proxy_cache:  # overnight and weekends, when proxy_ends reads the ends
+            _side.submit(quietly, proxy_tail, stock)
+    elif future and not shut:
+        if tf != "1m":
+            _side.submit(quietly, get_bars, symbol, "1m")
+        _side.submit(quietly, proxy_minutes, future, int(now) - 3600)
 
 
 def _trim(data: dict, limit: int, live: bool = True) -> dict:
@@ -1109,8 +1308,11 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/bars":
                 if g("tf", "1d") == "x1m":
                     raise RuntimeError("unknown timeframe x1m")
+                live = g("live", "1") != "0"
+                if live:
+                    warm(g("symbol"), g("tf", "1d"))
                 data = get_bars(g("symbol"), g("tf", "1d"))
-                return self._json(_trim(data, int(g("limit", "0") or 0), g("live", "1") != "0"))
+                return self._json(_trim(data, int(g("limit", "0") or 0), live))
             if u.path == "/api/batch":
                 syms = [s.strip().upper() for s in g("symbols").split(",") if s.strip()][:150]
                 tf = g("tf", "1d")
@@ -1121,6 +1323,8 @@ class Handler(SimpleHTTPRequestHandler):
 
                 def one(s):
                     try:
+                        if live:
+                            warm(s, tf)
                         return s, _trim(get_bars(s, tf), limit, live), None
                     except Exception as e:
                         return s, None, str(e)

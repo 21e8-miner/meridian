@@ -145,19 +145,7 @@ def stock_session(now: float) -> bool:
     return d.weekday() < 5 and not server.us_holiday(d.date()) and 9 * 60 + 30 <= mins < server.us_close_min(d.date()) + SETTLE // 60
 
 
-def last_close(now: float) -> float:
-    """The most recent close of a US stock session at or before `now` (16:00 New York time, 13:00
-    on a short day; weekends and holidays have none), as UTC seconds."""
-    d = datetime.fromtimestamp(now, server.ET)
-    day = d.date()
-    while True:
-        if day.weekday() < 5 and not server.us_holiday(day):
-            m = server.us_close_min(day)
-            # built from the calendar date so a daylight-saving change in between cannot shift the hour
-            c = datetime(day.year, day.month, day.day, m // 60, m % 60, tzinfo=server.ET)
-            if c <= d:
-                return c.timestamp()
-        day -= timedelta(days=1)
+last_close = server.us_last_close
 
 
 def session_state(now: float, day: int | None, trading: bool, closed: float) -> tuple:

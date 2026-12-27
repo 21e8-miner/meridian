@@ -9,7 +9,9 @@ import { evalRuleset, requiredTfs, describeCond, savedRulesets } from './conditi
 import * as alerts from './alerts.js';
 import { loadCustomIndicators } from './studio.js';
 import { loadModels } from './lab.js';
-import { Stream, follows, applyTick } from './stream.js';
+import { Streams, follows, applyTick, prints, applyPrint, printRow, hlCoin, heldTo } from './stream.js';
+import { feedOf } from './coins.js';
+import { feedName } from './coins.js';
 import { earlyNote } from './calendar.js';
 
 const $ = (id) => document.getElementById(id);
@@ -116,34 +118,53 @@ class Panel {
   }
 }
 
-// ───────────────────────── live trades pushed from Hyperliquid ─────────────────────────
-// Charts and watchlist rows that follow a Hyperliquid market move with each of its trades (see
+// ───────────────────────── live trades pushed from the exchanges ─────────────────────────
+// Charts and watchlist rows that follow a live market (a coin's exchange, or Hyperliquid) move with each of its trades (see
 // stream.js); the polls below still re-anchor them to the exchange.
 let wlRender = 0;
-const stream = new Stream((coin, px, at, candle) => {
-  alerts.onTick(coin, px, at);
+const stream = new Streams((coin, px, at, candle) => {
+  alerts.onTick(coin, px, at, candle);
   for (const p of panels) {
     const b = p.bars, f = follows(b);
-    if (f && f.coin === coin && applyTick(b, px, at, wallNow(b.meta.tz), candle)) { p.chart.tick(); if (p.idx === state.active) updateStatus(); }
+    if (f && f.coin === coin ? applyTick(b, px, at, wallNow(b.meta.tz), candle) : prints(b) === coin && applyPrint(b, px, at, wallNow(b.meta.tz), candle.hours, Date.now(), wallNow(b.meta.tz, at), stream.latest(coin))) { p.chart.tick(); if (p.idx === state.active) updateStatus(); }
   }
   let moved = false;
-  for (const [s, w] of wl.follow) {
-    const q = wl.quotes.get(s);
-    if (w.coin !== coin || !q || at / 1000 <= w.asof) continue;
-    const v = px * w.ratio;
-    q.last = v; q.chg = (v / w.base - 1) * 100; q.spark = [...q.spark.slice(0, -1), v]; moved = true;
-  }
-  if (moved && !wlRender) wlRender = setTimeout(() => { wlRender = 0; renderWatchlist(); }, 1000);
+  for (const [s, w] of wl.follow) if (w.coin === coin && moveQuote(wl.quotes.get(s), w, px, at, candle)) moved = true;
+  for (const [s, w] of wl.prints) if (w.coin === coin && printRow(wl.quotes.get(s), w, wl.follow.get(s), stream, px, at, candle.hours, wallNow(w.tz))) moved = true;
+  if (moved && !wlRender) wlRender = setTimeout(() => { wlRender = 0; tickWatchlist(); }, 250);
 });
+// One trade onto a watchlist row. Round-the-clock markets start a new day at 00:00 UTC (`next`): the
+// change is then against the day just ended, before the poll brings the new bar.
+function moveQuote(q, w, px, at, candle) {
+  if (!q || at / 1000 <= w.asof) return false;
+  const v = px * w.ratio;
+  if (w.next && (candle && candle.t ? candle.t : at) / 1000 >= w.next) { w.base = w.close; w.next = 0; q.spark = [...q.spark, v]; }
+  if (w.next) w.close = v;
+  if (w.estNote) { q.est = true; q.note = w.estNote; } // (a print may have stood here)
+  q.last = v; q.chg = (v / w.base - 1) * 100; q.spark = [...q.spark.slice(0, -1), v];
+  return true;
+}
 // A series just polled: bring it up to the newest trade already seen.
 function catchUp(b) {
   const f = follows(b), l = f && stream.latest(f.coin);
   if (l) applyTick(b, l.px, l.at, wallNow(b.meta.tz), l.candle);
+  const pr = prints(b), q = pr && stream.latest(pr);
+  if (q) applyPrint(b, q.px, q.at, wallNow(b.meta.tz), q.candle.hours, Date.now(), wallNow(b.meta.tz, q.at), q);
+}
+// The lines a page will need are known from its symbols alone for coins and Hyperliquid markets:
+// they are opened while the first bars load, and kept until every chart and the list have loaded.
+let early = new Set();
+function openEarly() {
+  for (const s of [...panels.map((p) => p.cfg.symbol), ...(wl.lists[wl.cur] || [])]) { const c = hlCoin(s) || feedOf(s); if (c) early.add(c); }
+  syncStream();
+  setTimeout(() => { early = new Set(); syncStream(); }, 10000);
 }
 function syncStream() {
   const coins = new Set();
-  for (const p of panels) { const f = follows(p.bars); if (f) coins.add(f.coin); }
+  for (const p of panels) { const f = follows(p.bars), pr = prints(p.bars); if (f) coins.add(f.coin); if (pr) coins.add(pr); }
   for (const w of wl.follow.values()) coins.add(w.coin);
+  for (const w of wl.prints.values()) coins.add(w.coin);
+  for (const c of early) coins.add(c);
   for (const c of alerts.streamCoins()) coins.add(c);
   stream.want(coins);
 }
@@ -151,13 +172,13 @@ function syncStream() {
 // What the active chart is actually showing: when its newest bar is from, and how far behind the
 // feed's own clock runs. The provider's "last trade" time alone is not trusted: for futures it reads
 // ten minutes ago even when no bar of the session has been published yet.
-function wallNow(tz) { try { return Date.parse(new Date().toLocaleString('en-US', { timeZone: tz || 'America/New_York' }) + ' UTC') / 1000; } catch { return Date.now() / 1000; } }
+function wallNow(tz, ms = Date.now()) { try { return Date.parse(new Date(ms).toLocaleString('en-US', { timeZone: tz || 'America/New_York' }) + ' UTC') / 1000; } catch { return Date.now() / 1000; } }
 const span = (s) => (s < 90 ? `${Math.max(0, Math.round(s))} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`);
 function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz)) {
   const n = b.t.length, intr = isIntraday(b.tf), lag = b.meta.asof ? nowUtc - b.meta.asof : NaN, barAge = nowWall - b.t[n - 1];
   const parts = [b.symbol];
   if (b.stale) parts.push('provider not answering');
-  const f = follows(b), streamed = !!f && stream.connected && b.live && b.live.tick > nowUtc - 60;
+  const f = follows(b), streamed = !!f && stream.connected(f.coin) && b.live && b.live.tick > nowUtc - 60;
   const lvAge = (lv) => span(Math.max(0, nowUtc - Math.max(lv.asof, lv.tick || 0))) + ' ago' + (streamed ? ', streaming' : '');
   if (b.live && b.live.kind === 'ext') {
     // a stock outside regular hours: the newest value is a real extended-hours print or an estimate
@@ -167,7 +188,7 @@ function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz))
     const phase = b.meta.holiday ? 'holiday' : !wk ? 'weekend' : mins >= 240 && mins < 570 ? 'pre-market' : mins >= close && mins < extEnd ? 'after hours' : 'overnight';
     const chg = lv.base ? ` ${fmtPrice(lv.price)} (${fmtPct((lv.price / lv.base - 1) * 100)} vs close)` : '';
     if (lv.isEst) { parts.push(`${phase} estimate via ${lv.src.split(':')[1]} perp (${lvAge(lv)})${chg}`); parts.push(`last exchange print ${span(lv.anchorAge)} ago`); }
-    else { parts.push(`${phase} · last print ${span(lv.anchorAge)} ago${chg}`); }
+    else { parts.push(`${phase} · last print ${span(lv.print ? nowUtc - lv.print : lv.anchorAge)} ago${lv.print > nowUtc - 60 ? ', streaming' : ''}${chg}`); }
     return { text: parts.join(' · '), late: false, live: true };
   }
   if (b.live) {
@@ -177,7 +198,14 @@ function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz))
     if (b.live.anchorAge > 1800) parts.push(`rough: last exchange print ${span(b.live.anchorAge)} ago`);
     return { text: parts.join(' · '), late: false, live: true };
   }
-  if (f && f.kind === 'native' && stream.connected) parts.push('streaming');
+  // (Yahoo's line stays up on its heartbeat: there, only a quote that reached this chart counts)
+  if (f && f.kind === 'spot' && stream.connected(f.coin) && (!f.coin.startsWith('yh:') || b.tick > nowUtc - 300)) {
+    parts.push(`live from ${feedName(f.coin)} (last ${f.coin.startsWith('yh:') ? 'quote' : 'trade'} ${span(Math.max(0, nowUtc - Math.max(b.tick || 0, b.meta.asof || 0)))} ago, streaming)`);
+    return { text: parts.join(' · '), late: false, live: true };
+  }
+  if (f && f.kind === 'native' && stream.connected(f.coin)) parts.push('streaming');
+  const pr = prints(b); // real prints pushed by Yahoo
+  if (pr && b.tick > nowUtc - 60 && stream.connected(pr)) parts.push('streaming');
   if (!b.meta.open) parts.push(b.meta.holiday ? `market closed (${b.meta.holiday})` : 'market closed');
   else { const note = earlyNote(b.meta.early, Math.floor((((nowWall % 86400) + 86400) % 86400) / 60)); if (note) parts.push(note); }
   if (b.meta.snapshot) parts.push(`shared snapshot ${span(Math.max(0, nowUtc - b.meta.snapshot))} old`);
@@ -343,7 +371,7 @@ function indicatorSettings(p, c) {
 }
 
 // ───────────────────────── watchlist ─────────────────────────
-const wl = { lists: store.get('watchlists', { Default: ['SPY', 'QQQ', 'IWM', 'AAPL', 'MSFT', 'NVDA', 'TSLA', 'AMZN', 'META', 'GLD', 'TLT', 'BTC-USD'] }), cur: store.get('wl.cur', 'Default'), quotes: new Map(), follow: new Map() };
+const wl = { lists: store.get('watchlists', { Default: ['SPY', 'QQQ', 'IWM', 'AAPL', 'MSFT', 'NVDA', 'TSLA', 'AMZN', 'META', 'GLD', 'TLT', 'BTC-USD'] }), cur: store.get('wl.cur', 'Default'), quotes: new Map(), follow: new Map(), prints: new Map() };
 if (!wl.lists[wl.cur]) wl.cur = Object.keys(wl.lists)[0];
 const saveWl = () => { store.set('watchlists', wl.lists); store.set('wl.cur', wl.cur); };
 function spark(vals, up) {
@@ -354,7 +382,8 @@ function spark(vals, up) {
 }
 function renderWatchlist() {
   const el = $('watchlist'), syms = wl.lists[wl.cur] || [], active = cur() ? cur().cfg.symbol : '';
-  clear(el);
+  const old = el.querySelector('.side-body'), scroll = old && el.dataset.list === wl.cur ? old.scrollTop : 0;
+  el.dataset.list = wl.cur; clear(el);
   el.append(h('div', { class: 'side-head' }, h('h3', null, 'Watchlist'),
     h('select', { onchange: (e) => { wl.cur = e.target.value; saveWl(); renderWatchlist(); refreshQuotes(); } }, Object.keys(wl.lists).map((k) => h('option', { value: k, selected: k === wl.cur }, k))),
     h('button', { class: 'icon-btn', title: `Add ${active} to this list`, onclick: () => { if (!syms.includes(active)) { syms.push(active); saveWl(); renderWatchlist(); refreshQuotes(); } } }, '+'),
@@ -368,28 +397,46 @@ function renderWatchlist() {
   const body = h('div', { class: 'side-body' });
   for (const s of syms) {
     const q = wl.quotes.get(s), up = q ? q.chg >= 0 : true;
-    body.append(h('div', { class: 'wl-row' + (s === active ? ' cur' : ''), onclick: () => setSymbol(s) },
+    body.append(h('div', { class: 'wl-row' + (s === active ? ' cur' : ''), 'data-sym': s, onclick: () => setSymbol(s) },
       h('span', { class: 'sym' }, s), h('span', { html: q ? spark(q.spark, q.spark[q.spark.length - 1] >= q.spark[0]) : '' }),
       h('span', { class: 'px' + (q && q.note ? (q.est ? ' est' : ' ext') : ''), title: q && q.note ? q.note : null }, q ? fmtPrice(q.last) : '…'), h('span', { class: 'ch ' + (up ? 'up' : 'dn') }, q ? fmtPct(q.chg) : ''),
       h('button', { class: 'x', title: 'Remove', onclick: (e) => { e.stopPropagation(); wl.lists[wl.cur] = syms.filter((x) => x !== s); saveWl(); renderWatchlist(); } }, '×')));
   }
   if (!syms.length) body.append(h('div', { class: 'hint', style: { padding: '8px 10px' } }, 'Empty list. Open a symbol and press +.'));
   el.append(body);
+  body.scrollTop = scroll;
+}
+// Streamed prices go into the rows as they stand: rebuilding the list every second would scroll it
+// back to the top and swallow clicks.
+function tickWatchlist() {
+  for (const row of $('watchlist').querySelectorAll('.wl-row')) {
+    const s = row.dataset.sym, q = wl.quotes.get(s); if (!q || !(wl.follow.has(s) || wl.prints.has(s))) continue;
+    const [, sp, px, ch] = row.children;
+    sp.innerHTML = spark(q.spark, q.spark[q.spark.length - 1] >= q.spark[0]);
+    px.textContent = fmtPrice(q.last); px.className = 'px' + (q.note ? (q.est ? ' est' : ' ext') : ''); px.title = q.note || ''; ch.textContent = fmtPct(q.chg); ch.className = 'ch ' + (q.chg >= 0 ? 'up' : 'dn');
+  }
 }
 async function refreshQuotes() {
   const syms = wl.lists[wl.cur] || [];
-  if (!syms.length) { wl.follow.clear(); syncStream(); return; } // an empty list follows nothing
+  if (!syms.length) { wl.follow.clear(); wl.prints.clear(); syncStream(); return; } // an empty list follows nothing
   try {
     const { bars } = await getBatch(syms, '1d', { limit: 30, maxAge: 55000, live: true });
-    wl.follow.clear();
+    wl.follow.clear(); wl.prints.clear();
     for (const [s, b] of bars) {
       const n = b.c.length; if (n < 2) continue;
-      const lv = b.live, ext = lv && lv.kind === 'ext' && lv.price, f = follows(b);
+      const lv = b.live, ext = lv && lv.kind === 'ext' && lv.price, f = follows(b), pr = prints(b);
+      // stocks, indexes and currencies move with their own prints, pushed by Yahoo
+      if (pr) wl.prints.set(s, { coin: pr, regular: !ext, base: ext ? b.c[n - 1] : b.c[n - 2], asof: lv ? (ext ? heldTo(lv) : 0) : b.meta.asof || 0, fresh: !!lv && !ext, day: b.t[n - 1], tz: b.meta.tz });
       // rows on a Hyperliquid market (or estimated from one) move with its trades: base is what the change is against
-      if (f) wl.follow.set(s, { coin: f.coin, ratio: f.ratio, base: ext ? b.c[n - 1] : b.c[n - 2], asof: lv ? lv.asof : b.fetched || b.meta.asof || 0 });
+      if (f) wl.follow.set(s, { coin: f.coin, ratio: f.ratio, base: ext ? b.c[n - 1] : b.c[n - 2], asof: lv ? lv.asof : b.fetched || b.meta.asof || 0, close: b.c[n - 1], next: f.kind === 'spot' || f.kind === 'native' ? b.t[n - 1] + 86400 : 0 });
       // outside regular hours a stock shows its latest extended print or estimate, against the close
       wl.quotes.set(s, ext ? { last: lv.price, chg: (lv.price / b.c[n - 1] - 1) * 100, spark: [...b.c, lv.price], note: lv.isEst ? `Estimate via ${lv.src.split(':')[1]} perp; change is against the last close` : 'Latest extended-hours print; change is against the last close', est: !!lv.isEst }
-        : { last: b.c[n - 1], chg: (b.c[n - 1] / b.c[n - 2] - 1) * 100, spark: b.c, note: lv ? `Live estimate via ${lv.src.split(':')[1]}` : '', est: !!lv });
+        : { last: b.c[n - 1], chg: (b.c[n - 1] / b.c[n - 2] - 1) * 100, spark: b.c, note: lv ? `Live estimate via ${lv.src.split(':')[1]}` : f && f.kind === 'spot' ? `Live from ${feedName(f.coin)}` : '', est: !!lv });
+      if (f && wl.quotes.get(s).est) wl.follow.get(s).estNote = wl.quotes.get(s).note;
+      const l = f && stream.latest(f.coin); // a poll can be older than the last trade seen
+      if (l) moveQuote(wl.quotes.get(s), wl.follow.get(s), l.px, l.at, l.candle);
+      const p = pr && stream.latest(pr);
+      if (p) printRow(wl.quotes.get(s), wl.prints.get(s), wl.follow.get(s), stream, p.px, p.at, p.candle.hours, wallNow(b.meta.tz));
     }
     renderWatchlist();
     syncStream();
@@ -581,7 +628,7 @@ function init() {
 
   backend().then((be) => { if (be.mode !== 'static') return; document.documentElement.dataset.mode = 'shared'; const ix = be.info(); $('symbol-input').title = `Shared page: ${ix.symbols.length} symbols with history, plus Hyperliquid's live markets (try XYZ100). Run Meridian locally to chart anything.`; });
   loadCustomIndicators(); loadModels();
-  buildToolbar(); buildDrawTools(); initSearch(); buildPanels(); renderWatchlist(); refreshQuotes();
+  buildToolbar(); buildDrawTools(); initSearch(); buildPanels(); openEarly(); renderWatchlist(); refreshQuotes();
   if (linked && linked.view !== 'chart') goto(linked.view); else writeHash();
   alerts.start();
   bus.on('alerts', () => { for (const p of panels) p.chart.setAlertLines(alerts.priceLevels(p.cfg.symbol)); syncStream(); });

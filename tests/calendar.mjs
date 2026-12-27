@@ -1,7 +1,7 @@
 // node tests/calendar.mjs — the page's US calendar (web/js/calendar.js) and the session helpers
 // around it in web/js/static.js. tests/parity.mjs checks both against server.py date by date; these
 // are the cases with a story.
-import { usHoliday, usEarlyClose, futuresHalt, dayOf, clock, earlyNote } from '../web/js/calendar.js';
+import { usLastClose, usHoliday, usEarlyClose, futuresHalt, dayOf, clock, earlyNote } from '../web/js/calendar.js';
 import * as S from '../web/js/static.js';
 import { check, done } from './fixture.mjs';
 
@@ -33,5 +33,42 @@ check('a daily bar\'s session close: 13:00 for a US stock on a short day, the ma
     && S.tzOffset('America/New_York', at('2026-11-01T05:30:00Z')) === -14400 && S.tzOffset('America/New_York', at('2026-11-01T07:00:00Z')) === -18000);
   // Sunday 18:00 EDT is 22:00 UTC: futures open, with the offset already read that morning
   check('... so futures open on time the Sunday the clocks go forward', S.sessionOpen('NQ=F', at('2026-03-08T22:05:00Z'), 0) && !S.sessionOpen('NQ=F', at('2026-03-08T21:30:00Z'), 0));
+}
+// what a daily chart or watchlist row downloads from the live market over a weekend
+{
+  const realFetch = globalThis.fetch, asks = [], now = Math.floor(Date.now() / 1000), last = now - 40 * 3600;
+  let quiet = false, refuse = 0;
+  globalThis.fetch = async (u, o) => {
+    if (refuse-- > 0) return { ok: false, status: 429 };
+    const r = JSON.parse(o.body).req, out = []; asks.push([r.startTime / 1000, r.endTime / 1000]);
+    if (!(quiet && r.startTime / 1000 > now - 3600)) for (let t = Math.ceil(r.startTime / 60000) * 60; t <= Math.min(now, r.endTime / 1000) && out.length < 5000; t += 60) out.push({ t: t * 1000, o: 1, h: 1, l: 1, c: t % 997 });
+    return { ok: true, json: async () => out };
+  };
+  try {
+    const rows = await S.proxyEnds('xyz:ENDS', last), n = asks.length;
+    check('proxyEnds: two short requests, around the last print and the newest minutes', n === 2 && rows.length < 60 && rows[0][0] <= last - 540 && rows[rows.length - 1][0] > now - 61 && rows.every((r, i) => !i || r[0] > rows[i - 1][0]), [n, rows.length]);
+    await Promise.all([S.proxyEnds('xyz:ENDS', last), S.proxyEnds('xyz:ENDS', last)]);
+    check('... kept for the next callers', asks.length === n);
+    await S.proxyEnds('xyz:NEAR', now - 1200);
+    check('a print of the last hour and a half: one request for the whole path', asks.length === n + 1 && asks[n][0] === now - 1800);
+    quiet = true; const q = await S.proxyEnds('xyz:QUIET', last);
+    check('nothing traded in the last half hour: the whole path is read', q.length > 2000);
+    // throttled: once more, then the minutes read lately
+    quiet = false; const realSet = globalThis.setTimeout, realNow = Date.now; globalThis.setTimeout = (f) => { f(); return 0; };
+    try {
+      refuse = 1; const first = await S.proxyEnds('xyz:THR', last);
+      check('throttled once: asked again and answered', first.length > 20);
+      Date.now = () => realNow() + 20000; refuse = 99;
+      const again = await S.proxyEnds('xyz:THR', last);
+      check('still throttled: the minutes of twenty seconds ago stand in', JSON.stringify(again) === JSON.stringify(first));
+      Date.now = () => realNow() + 300000; let err = ''; refuse = 99;
+      try { await S.proxyEnds('xyz:THR', last); } catch (e) { err = e.message; }
+      check('... but not those of five minutes ago', err.includes('429'), err);
+      // charts sharing a market share its failure instead of repeating it in turn
+      Date.now = () => realNow() + 600000; refuse = 99; asks.length = 0; const before = refuse;
+      const all = await Promise.allSettled([1, 2, 3, 4].map(() => S.proxyMinutes('xyz:FAIL', now)));
+      check('a failed read is made once for every chart that wanted it', all.every((x) => x.status === 'rejected') && before - refuse === 2, before - refuse);
+    } finally { globalThis.setTimeout = realSet; Date.now = realNow; }
+  } finally { globalThis.fetch = realFetch; }
 }
 done('calendar');

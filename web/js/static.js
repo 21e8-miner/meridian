@@ -11,7 +11,7 @@ const HL = 'https://api.hyperliquid.xyz/info';
 export const SEC = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '1d': 86400 };
 const STOCK_TYPES = ['EQUITY', 'ETF'];
 const MAX_PROXY_MINUTES = 15000;
-import { usHoliday, usEarlyClose, usCloseMin, dayCloseSec, futuresHalt } from './calendar.js';
+import { usLastClose, usHoliday, usEarlyClose, usCloseMin, dayCloseSec, futuresHalt } from './calendar.js';
 
 const LAG_MIN = 20;
 
@@ -196,7 +196,7 @@ export function spliceExt(data, ext, proxy, tf, coin, now) {
   const [mins, lastReal0] = stockMinutes(rthEnd, data.c[k], rows, pw, wall(now));
   if (!mins.length) return data;
   const lastReal = Math.min(lastReal0, wall(now)), tail = mins[mins.length - 1];
-  const live = { kind: 'ext', src: mins.some((m) => m[6]) ? coin : null, anchor: lastReal, anchorAge: Math.floor(wall(now) - lastReal), asof: Math.floor(now), price: round(tail[4]), base: data.c[k], isEst: !!tail[6], partial: false };
+  const live = { kind: 'ext', src: mins.some((m) => m[6]) ? coin : null, anchor: lastReal, anchorAge: Math.floor(wall(now) - lastReal), asof: Math.floor(now), price: round(tail[4]), base: data.c[k], isEst: !!tail[6], partial: false, read: Math.floor(ext.fetched || now) };
   if (tail[6]) { // the scale of the newest estimate, so the page can move it with each live trade
     let p = null; for (let i = pw.length - 1; i >= 0; i--) if (pw[i][0] === tail[0]) { p = pw[i]; break; }
     if (p && p[4]) live.ratio = Number((tail[4] / p[4]).toFixed(6));
@@ -238,18 +238,28 @@ export function regroup(data, tf) {
 
 // ───────────────────────── network ─────────────────────────
 async function post(body) {
-  const r = await fetch(HL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const ask = () => fetch(HL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let r = await ask();
+  if (r.status === 429) { await new Promise((ok) => setTimeout(ok, 1500)); r = await ask(); } // over its allowance, which refills all the time: once more
   if (!r.ok) throw new Error(`live market HTTP ${r.status}`);
   return r.json();
 }
 const hlCandles = (coin, interval, startS, endS) => post({ type: 'candleSnapshot', req: { coin, interval, startTime: Math.floor(startS) * 1000, endTime: Math.floor(endS) * 1000 } });
 
+const HL_KEEP = 120; // seconds: minutes read this recently stand in when Hyperliquid does not answer (server.py: HL_KEEP)
+const HL_PAUSE = 5; // seconds a failed read speaks for every chart that wanted the same (server.py: _hl_once)
+const proxyFailed = new Map(); // coin -> { at, e }
 const proxyCache = new Map(); // coin -> { at, first, rows, pending }
 const row = (c) => [Math.floor(Number(c.t) / 1000), Number(c.o), Number(c.h), Number(c.l), Number(c.c)];
 export async function proxyMinutes(coin, startS) {
   const hit = proxyCache.get(coin), now = Date.now() / 1000;
   if (hit && hit.pending) { try { await hit.pending; } catch { /* retried below */ } return proxyMinutes(coin, startS); }
   if (hit && now - hit.at < 3 && hit.first <= startS) return hit.rows;
+  const bad = proxyFailed.get(coin);
+  if (bad && now - bad.at < HL_PAUSE) {
+    if (hit && hit.first <= startS && now - hit.at < HL_KEEP) return hit.rows;
+    throw bad.e;
+  }
   const work = (async () => {
     let rows, first;
     if (hit && hit.first <= startS && hit.rows.length && now - hit.rows[hit.rows.length - 1][0] < 4000 * 60) {
@@ -269,7 +279,37 @@ export async function proxyMinutes(coin, startS) {
   })();
   proxyCache.set(coin, { ...(hit || { at: 0, first: Infinity, rows: [] }), pending: work });
   try { const fresh = await work; proxyCache.set(coin, fresh); return fresh.rows; }
-  catch (e) { if (hit) proxyCache.set(coin, { at: hit.at, first: hit.first, rows: hit.rows }); else proxyCache.delete(coin); throw e; }
+  catch (e) {
+    proxyFailed.set(coin, { at: Date.now() / 1000, e });
+    if (hit) proxyCache.set(coin, { at: hit.at, first: hit.first, rows: hit.rows }); else proxyCache.delete(coin);
+    if (hit && hit.first <= startS && now - hit.at < HL_KEEP) return hit.rows;
+    throw e;
+  }
+}
+
+// The two stretches a daily chart or a watchlist row needs (server.py: proxy_ends): around the last
+// real print, for the scale, and the newest minutes, for the price. Hyperliquid allows an address
+// 1,200 units a minute and charts candles by the count, so a watchlist of whole weekends runs out.
+const endsCache = new Map(); // coin|last or coin|tail -> { at, rows: promise }
+export async function proxyEnds(coin, lastUtc) {
+  const now = Date.now() / 1000, hit = proxyCache.get(coin);
+  if (now - lastUtc < 90 * 60 || (hit && hit.first <= lastUtc - 600 && hit.rows.length && now - hit.rows[hit.rows.length - 1][0] < 90 * 60)) return proxyMinutes(coin, lastUtc - 600);
+  const stretch = (key, start, end, keep) => {
+    let got = endsCache.get(key);
+    if (!got || now - got.at >= keep) {
+      const old = got, mine = got = { at: now, rows: null };
+      got.rows = hlCandles(coin, '1m', start, end).then((r) => r.map(row)).catch((e) => {
+        if (endsCache.get(key) === mine) { if (old) endsCache.set(key, old); else endsCache.delete(key); }
+        if (old && now - old.at < HL_KEEP) return old.rows;
+        throw e;
+      });
+      endsCache.set(key, got);
+    }
+    return got.rows;
+  };
+  const [anchor, tail] = await Promise.all([stretch(`${coin}|${lastUtc}`, lastUtc - 600, lastUtc + 60, 6 * 3600), stretch(`${coin}|tail`, now - 1800, now + 60, 3)]);
+  if (!tail.length) return proxyMinutes(coin, lastUtc - 600); // nothing traded lately: the newest candle is further back
+  return anchor.filter((r) => r[0] < tail[0][0]).concat(tail);
 }
 
 // ── the snapshot ──
@@ -415,6 +455,18 @@ async function loadFile(tf, symbol) {
     throw err;
   }
 }
+// Start loading what addLive will need besides the symbol's own bars (server.py: warm), so a chart
+// waits for its slowest request and not for their sum. Failures are met, and handled, by addLive.
+function warm(symbol, tf, ix, now) {
+  const quiet = (p) => { p.catch(() => {}); }, shut = !sessionOpen(symbol, now, 0);
+  if (ix.stocks[symbol] && shut) {
+    quiet(loadFile('x1m', symbol));
+    if (tf !== '1d') quiet(proxyMinutes(ix.stocks[symbol], usLastClose(wallFn()(now)) - tzOffset('America/New_York', now) - 7200 - 3600)); // the hour: a clock change in between
+  } else if (ix.live[symbol] && !shut) {
+    if (tf !== '1m') quiet(loadFile('1m', symbol));
+    quiet(proxyMinutes(ix.live[symbol], now - 3600));
+  }
+}
 const EMPTY = { t: [], o: [], h: [], l: [], c: [], v: [] };
 
 async function addLive(data, ix) {
@@ -422,7 +474,8 @@ async function addLive(data, ix) {
   const coin = ix.live[symbol] || ix.stocks[symbol] || null, stock = STOCK_TYPES.includes(data.meta.type);
   if ((!coin && !stock) || !SEC[tf] || !data.t.length) return data;
   try {
-    const wall = wallFn(data.meta.tz), toUtc = (w) => Math.floor(w - (wall(now) - now));
+    const wall = wallFn(data.meta.tz);
+    const toUtc = (w) => { const u = Math.floor(w - (wall(now) - now)); return u + Math.floor(w - wall(u)); }; // by the offset then, not now: the clocks may have changed over the weekend
     if (sessionOpen(symbol, now, 0)) {
       // the snapshot is minutes old: project the stretch since its last exchange print
       const found = coin && liveAnchor(data, tf);
@@ -438,8 +491,8 @@ async function addLive(data, ix) {
       let ext = EMPTY, proxy = [];
       if (!coin && !(ix.by.get(symbol) || { tfs: [] }).tfs.includes('x1m')) return data; // no extended prints kept and nothing to project from
       try { ext = await loadFile('x1m', symbol); } catch { /* none in the snapshot */ }
-      const start = toUtc(data.t[data.t.length - 1] + (tf === '1d' ? dayClose(symbol, data.t[data.t.length - 1]) : SEC[tf])) - 300;
-      if (coin && now - start <= MAX_PROXY_MINUTES * 60) { try { proxy = await proxyMinutes(coin, start); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
+      const end = data.t[data.t.length - 1] + (tf === '1d' ? dayClose(symbol, data.t[data.t.length - 1]) : SEC[tf]), start = toUtc(end) - 300;
+      if (coin && now - start <= MAX_PROXY_MINUTES * 60) { try { proxy = tf === '1d' ? await proxyEnds(coin, toUtc(Math.max(end, ext.t.length ? ext.t[ext.t.length - 1] + 60 : 0))) : await proxyMinutes(coin, start); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
       return spliceExt(data, ext, proxy, tf, coin, now);
     }
   } catch (e) { console.warn(`live fill failed for ${symbol}:`, e.message); }
@@ -447,6 +500,7 @@ async function addLive(data, ix) {
 }
 
 // ───────────────────────── backend interface (same shape as the server's responses) ─────────────────────────
+function copyBars(d) { const out = { ...d }; for (const k of ['t', 'o', 'h', 'l', 'c', 'v', 'a']) if (Array.isArray(d[k])) out[k] = d[k].slice(); return out; }
 export const mode = 'static';
 export async function init() { await loadIndex(true); return index; }
 export function info() { return index; }
@@ -462,10 +516,12 @@ export async function bars(symbol, tf, live = true) {
   const ix = await loadIndex();
   if (!ix.by.has(symbol)) throw new Error(`not in the shared data set (${ix.symbols.length} symbols). Live markets work too: try XYZ100. Run Meridian locally for any symbol.`);
   const src = tf === '15m' || tf === '30m' ? '5m' : tf;
+  if (live) warm(symbol, tf, ix, now);
   let data = await loadFile(src, symbol);
   const fetched = data.fetched || ix.generated; // when this series was read from the exchange feed
   if (src !== tf) data = regroup(data, tf);
-  const out = live ? await addLive(data, ix) : data;
+  const filled = live ? await addLive(data, ix) : data;
+  const out = live && filled === data ? copyBars(filled) : filled; // pushed quotes write into a chart's arrays: never the kept file's
   return { ...out, meta: { ...out.meta, open: sessionOpen(symbol, now), ...marketDay(symbol, now), snapshot: fetched } };
 }
 
