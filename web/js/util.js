@@ -36,6 +36,70 @@ export function fmtPrice(p) {
   const d = a >= 1000 ? 2 : a >= 1 ? 2 : a >= 0.01 ? 4 : 6;
   return p.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 }
+// The browser tab's title for a chart: its symbol and newest price, so a tab in the background can be
+// read at a glance. Outside regular hours a stock shows its extended price, '≈' when that is an estimate.
+export function tabTitle(b) {
+  const n = b && b.c ? b.c.length : 0;
+  if (!n) return 'Meridian';
+  const lv = b.live && b.live.kind === 'ext' && b.live.price > 0 ? b.live : null;
+  return `${b.symbol} ${lv && lv.isEst ? '≈' : ''}${fmtPrice(lv ? lv.price : b.c[n - 1])} · Meridian`;
+}
+// ── a series' bar axis ──
+// Drawings are saved by time and placed by bar index. Between two bars a time sits in proportion.
+// Outside the loaded bars there is nothing to count, so time turns into bars at the series' own
+// average rate, nights, weekends and holidays included: a line anchored before an intraday chart's
+// history then slopes as it does on the daily chart, as near as an average allows (the bar step
+// would count every night as bars). Right of the newest bar the rest of its own session is still
+// counted at the bar step (11:00 is twelve 5-minute bars after 10:00, and a point drawn there must be
+// on that bar when it arrives); only past the session's end does the average take over. The chart
+// and the alerts both read these, so an alert watches the line that is drawn. idxOfTime and
+// timeOfIdx are exact inverses.
+export function barSpan(T) { const n = T.length; return n > 1 && T[n - 1] > T[0] ? (T[n - 1] - T[0]) / (n - 1) : 86400; }
+// The axis right of the newest bar: `k` bars at `step` (what is left of the session), then `span` a bar.
+// The step is the median recent gap; a session is a run of bars with no gap of 3 steps or more, and
+// the longest recent one says how long the newest has to run (a week of daily bars is a session too).
+// A market that never closes has no such gap: k is 0 and span equals step.
+const axisMemo = new WeakMap();
+function axisAhead(T) {
+  const n = T.length; let m = axisMemo.get(T);
+  if (m && m.n === n && m.first === T[0] && m.last === T[n - 1]) return m;
+  const span = barSpan(T), lo = Math.max(1, n - 3000), g = [];
+  for (let i = lo; i < n; i++) g.push(T[i] - T[i - 1]);
+  g.sort((a, b) => a - b);
+  let step = g.length ? g[g.length >> 1] : span, k = 0;
+  if (!(step > 0)) step = span;
+  if (step < span) {
+    let start = lo - 1, longest = 0;
+    for (let i = lo; i < n; i++) if (T[i] - T[i - 1] > 2.5 * step) { longest = Math.max(longest, T[i - 1] - T[start]); start = i; }
+    k = Math.max(0, (longest - (T[n - 1] - T[start])) / step);
+  }
+  m = { n, first: T[0], last: T[n - 1], step, span, k };
+  axisMemo.set(T, m);
+  return m;
+}
+export function idxOfTime(T, t) {
+  const n = T.length;
+  if (t <= T[0]) return (t - T[0]) / barSpan(T);
+  if (t >= T[n - 1]) { const a = axisAhead(T), d = t - T[n - 1]; return n - 1 + (d <= a.k * a.step ? d / a.step : a.k + (d - a.k * a.step) / a.span); }
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= t) lo = m; else hi = m; }
+  return lo + (t - T[lo]) / (T[hi] - T[lo]);
+}
+export function timeOfIdx(T, i) {
+  const n = T.length;
+  if (i <= 0) return T[0] + i * barSpan(T);
+  if (i >= n - 1) { const a = axisAhead(T), j = i - (n - 1); return T[n - 1] + (j <= a.k ? j * a.step : a.k * a.step + (j - a.k) * a.span); }
+  const f = Math.floor(i);
+  return T[f] + (i - f) * (T[f + 1] - T[f]);
+}
+// Price of a drawn line (hline, trend, ray: `pts` by time) at bar index i. On a log chart the line is
+// straight in log-price, so that is where it is read.
+export function lineValue(T, d, i, log = false) {
+  const a = d.pts[0], b = d.pts[1];
+  if (d.type === 'hline' || !b) return a.p;
+  const i1 = idxOfTime(T, a.t), i2 = idxOfTime(T, b.t), f = i2 === i1 ? 0 : (i - i1) / (i2 - i1);
+  return log && a.p > 0 && b.p > 0 ? Math.exp(Math.log(a.p) + (Math.log(b.p) - Math.log(a.p)) * f) : a.p + (b.p - a.p) * f;
+}
 export function fmtNum(x, d = 2) {
   if (x == null || x !== x) return '–';
   return x.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });

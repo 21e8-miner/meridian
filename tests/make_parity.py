@@ -106,6 +106,44 @@ for (y, mo, d) in ((2026, 11, 17), (2026, 7, 14)):
     cols, partial, added, runs = server._merge_minutes(rth, k, mins, "1h")
     add("mergeMinutes", [rth, k, [list(m) for m in mins], "1h"], {"cols": dict(zip("tohlcv", cols)), "partial": partial, "added": added, "runs": runs})
 
+# 3b. the end of the regular session's last bar: hourly stock bars sit on the 09:30 grid, so the last
+# one (15:30, or 12:30 before a 13:00 close) holds half an hour and the first later bar starts at the close
+for (y, mo, d, hh) in ((2026, 11, 17, 16), (2026, 7, 14, 16), (2026, 12, 24, 13), (2026, 11, 27, 13)):
+    mid = (wall(ts(y, mo, d, 12, 0)) // 86400) * 86400
+    for sym in ("NVDA", "HSBA.L"):
+        for tf in ("5m", "30m", "1h", "1d"):
+            for t in ((mid,) if tf == "1d" else (mid + hh * 3600 - server.INTERVAL_SEC[tf], mid + hh * 3600 - 1800, mid + hh * 3600, mid + 16 * 3600, mid + 12 * 3600)):
+                add("sessionEnd", [sym, t, tf], server.session_end(sym, t, tf))
+    cl = mid + hh * 3600; ucl = ts(y, mo, d, hh, 0); nowh = ucl + 33 * 60 + 15
+    rth = series(cl - 1800 - 2 * 3600, 3, 3600, 100.0, "1h", sym="NVDA", typ="EQUITY")
+    pr = [[cl + 60 * k, 104.0 + k, 112.1 if k == 5 else 105.0 + k, 103.5, 104.5 + k, 1000 + k] for k in (0, 5, 20, 31)]
+    exh = {k: [r[i] for r in pr] for i, k in enumerate("tohlcv")}
+    pxh = proxy(ucl - 4 * 60, 39, 163.0)
+    for e, p, c in ((exh, pxh, "xyz:NVDA"), (exh, [], None), ({k: [] for k in "tohlcv"}, pxh, "xyz:NVDA"))[:1 if d == 27 else 3]:
+        add("spliceExt", [rth, e, p, "1h", c, nowh], server.splice_ext(rth, e, [tuple(r) for r in p], "1h", c, nowh))
+    mm = [[cl + 60 * k, 1.0, 2.0, 0.5, 1.5, 7, k % 2 == 0] for k in (0, 29, 30, 61, 3 * 60 + 1)]
+    cols, partial, added, runs = server._merge_minutes(rth, 2, [tuple(m) for m in mm], "1h", cl)
+    add("mergeMinutes", [rth, 2, mm, "1h", cl], {"cols": dict(zip("tohlcv", cols)), "partial": partial, "added": added, "runs": runs})
+
+# 3c. a 1-minute anchor older than the chart's own newest print is not used (a stale copy of the
+# 1m series): the fill starts from the chart's own last print and no real bar is widened
+for (y, mo, d) in ((2026, 11, 17), (2026, 7, 14)):
+    u10 = ts(y, mo, d, 10, 0); w10 = wall(u10); now = u10 + 14 * 60 + 20
+    px = proxy(u10 - 40 * 60, 56, 20100.0)
+    for tf, step, n in (("5m", 300, 3), ("1h", 3600, 2), ("1d", 86400, 2)):
+        b = series((w10 // step) * step - (n - 1) * step, n, step, 20000.0, tf, asof=u10 + 150)
+        k, own = server.live_anchor(b, tf)
+        bt = {"t": b["t"], "meta": b["meta"]}
+        for at_ in (w10 - 30 * 60, b["t"][k] - 60, b["t"][k], own - 121, own - 120, own + 60):
+            add("freshAnchor", [[at_, 20010.0], bt, k, own, tf], (lambda r: list(r) if r else None)(server.fresh_anchor((at_, 20010.0), b, k, own, tf)))
+        add("freshAnchor", [None, bt, k, own, tf], None)
+        nb = dict(bt, v=b["v"], meta=dict(b["meta"], asof=None)); k2, own2 = server.live_anchor(nb, tf)   # no last-trade time: only the bar's own start to go by
+        for at_ in (nb["t"][k2] - 60, nb["t"][k2] + 60):
+            add("freshAnchor", [[at_, 20010.0], nb, k2, own2, tf], (lambda r: list(r) if r else None)(server.fresh_anchor((at_, 20010.0), nb, k2, own2, tf)))
+        if tf == "5m" or (tf == "1h" and mo == 7):
+            a = [w10 - 30 * 60, 20010.0]
+            add("spliceLive", [b, px, "NQ=F", tf, "xyz:XYZ100", now, a], server.splice_live(b, [tuple(r) for r in px], "NQ=F", tf, "xyz:XYZ100", now, tuple(a)))
+
 # 4. live-market candles
 cand = [{"t": 1794785400000 + 60000 * i, "o": str(28095.0 + i), "h": str(28099.5 + i), "l": str(28086.25 + i), "c": str(28089.0 + i * 1.5), "v": str(2.9 + i), "n": 3} for i in range(6)]
 for nowc in (1794785400 + 5 * 60 + 20, 1794785400 + 9 * 60):

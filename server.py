@@ -87,6 +87,7 @@ _STOCKS = ("NVDA SKHY SNDK SOXL MU SPCX DRAM AMD GOOGL CRCL AAPL EWY INTC NBIS K
            "META COIN MRVL CRWV HOOD MRNA AVGO RKLB TSM IREN ORCL SMH DELL ASML PLTR CBRS SKHX").split()
 STOCK_PROXY = {**{n: "xyz:" + n for n in _STOCKS},
                "SPY": "xyz:SP500", "QQQ": "xyz:XYZ100", "GLD": "xyz:GOLD", "IAU": "xyz:GOLD", "SLV": "xyz:SILVER", "USO": "xyz:CL"}
+ANCHOR_SLACK = 120  # seconds the shared 1-minute anchor may sit behind a chart's own newest print (see fresh_anchor)
 MAX_PROXY_MINUTES = 15000  # paged, 5000 candles a request; covers a long holiday weekend
 STOCK_TYPES = ("EQUITY", "ETF")
 
@@ -811,17 +812,59 @@ def anchor_from_1m(m1: dict) -> tuple[int, float] | None:
     return T[k] + 60, C[k]
 
 
-def _merge_minutes(data: dict, k: int, mins: list, tf: str):
+def session_end(symbol: str, t: int, tf: str) -> int:
+    """Wall-clock time the regular session's last bar (starting at t) ends: the calendar's close,
+    not t plus the interval. The provider's hourly stock bars sit on the 09:30 grid, so the last
+    one starts at 15:30 and holds half an hour. A bar starting at or after the close keeps its width."""
+    if tf == "1d":
+        return t + day_close_sec(t, symbol)
+    end, close = t + INTERVAL_SEC[tf], (t // 86400) * 86400 + day_close_sec(t, symbol)
+    return min(end, close) if t < close else end
+
+
+def fresh_anchor(anchor, data: dict, k: int, own: int, tf: str):
+    """The shared 1-minute anchor, or None when that copy is behind the chart's own bars (the last
+    good copy after a failed read, or one read earlier): every projected minute between an old
+    anchor and the chart's newest print would put the proxy's range into bars the exchange already
+    reported. A current copy's last complete minute ends under a minute before that print."""
+    if not anchor:
+        return None
+    start = data["t"][k] - 6 * 3600 if tf == "1d" else data["t"][k]  # where bar k begins (a trade date begins at 18:00)
+    floor = max(start, own - ANCHOR_SLACK) if data["meta"].get("asof") else start
+    return anchor if anchor[0] >= floor else None
+
+
+def _regular_fn(symbol: str):
+    """wall-clock time -> is that minute inside the instrument's regular session (the close excluded)?"""
+    w, days = world_session(symbol), {}
+
+    def regular(wt: int) -> bool:
+        n = int(wt) // 86400
+        if n not in days:
+            d = date.fromordinal(719163 + n)
+            days[n] = None if d.weekday() >= 5 or (not w and us_holiday(d)) else (w[1], w[2]) if w else (9 * 60 + 30, us_close_min(d))
+        span = days[n]
+        return span is not None and span[0] <= (int(wt) % 86400) // 60 < span[1]
+
+    return regular
+
+
+def _merge_minutes(data: dict, k: int, mins: list, tf: str, origin: int | None = None):
     """Fold 1-minute samples (wall, o, h, l, c, v, is_estimate) into `data` after bar k, on data's
-    own bar grid. Returns (columns, partial, bars_added, runs) where runs lists the [first, last]
-    start times of consecutive added bars made only of estimates."""
+    own bar grid; with `origin`, samples from that time on sit on a grid starting there (the bars
+    after a close that falls inside bar k's interval), except the minutes of a later regular
+    session, which are on data's grid again (an old copy of the series under current minutes:
+    sessions close at the same minute of the hour, so one origin serves every stretch). Returns (columns, partial, bars_added, runs)
+    where runs lists the [first, last] start times of consecutive added bars made only of estimates."""
     interval, daily = INTERVAL_SEC[tf], tf == "1d"
+    regular = _regular_fn(data["symbol"]) if origin is not None and not daily else None
     T, O, H, L, C, V = (list(data[x][: k + 1]) for x in "tohlcv")
     flags: list[bool] = []
     partial = False
     for (wt, o, h, l, c, v, est) in mins:
         o, h, l, c = (_round(x) for x in (o, h, l, c))
-        b = ((wt + 6 * 3600) // 86400) * 86400 if daily else T[k] + ((wt - T[k]) // interval) * interval
+        g = origin if origin is not None and wt >= origin and not (regular and regular(wt)) else T[k]
+        b = ((wt + 6 * 3600) // 86400) * 86400 if daily else g + ((wt - g) // interval) * interval
         if b <= T[-1]:
             H[-1], L[-1], C[-1] = max(H[-1], h, c), min(L[-1], l, c), c
             V[-1] += v
@@ -858,6 +901,7 @@ def splice_live(data: dict, minutes: list, symbol: str, tf: str, coin: str, now:
     if not found or not minutes:
         return data
     k, own = found
+    anchor = fresh_anchor(anchor, data, k, own, tf)
     anchor, price = anchor if anchor else (own, data["c"][k])
     wall = _wall_fn(data["meta"].get("tz"))
     pm = [(wall(u), o, h, l, c, u) for (u, o, h, l, c) in minutes]
@@ -870,8 +914,9 @@ def splice_live(data: dict, minutes: list, symbol: str, tf: str, coin: str, now:
     if i < 0 or anchor - 1 - pm[i][0] > 180 or not pm[i][4]:
         return data  # the proxy has no candle at the anchor: nothing to scale from
     ratio = price / pm[i][4]
+    start = data["t"][k] - 6 * 3600 if tf == "1d" else data["t"][k]  # nothing from before bar k may fold into it
     mins = [(wt, ratio * o, ratio * h, ratio * l, ratio * c, 0, True) for (wt, o, h, l, c, u) in pm[i + 1:]
-            if session_open(symbol, datetime.fromtimestamp(u, ET), lag=0)]
+            if wt >= start and session_open(symbol, datetime.fromtimestamp(u, ET), lag=0)]
     (T, O, H, L, C, V), partial, added, runs = _merge_minutes(data, k, mins, tf)
     if not partial and not added:
         return data
@@ -933,7 +978,7 @@ def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, no
         return data
     k, daily = len(T) - 1, tf == "1d"
     wall = _wall_fn(data["meta"].get("tz"))
-    rth_end = T[k] + day_close_sec(T[k], data["symbol"]) if daily else T[k] + INTERVAL_SEC[tf]
+    rth_end = session_end(data["symbol"], T[k], tf)
     rows = [r for r in zip(ext["t"], ext["o"], ext["h"], ext["l"], ext["c"], ext["v"]) if r[0] >= rth_end]
     pw = [(wall(u), o, h, l, c) for (u, o, h, l, c) in proxy]
     mins, last_real = stock_minutes(rth_end, data["c"][k], rows, pw, wall(now))
@@ -951,7 +996,7 @@ def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, no
     if daily:
         out["live"] = {**live, "from": None, "bars": 0, "est": []}
         return out
-    (T2, O, H, L, C, V), _partial, added, runs = _merge_minutes(data, k, mins, tf)
+    (T2, O, H, L, C, V), _partial, added, runs = _merge_minutes(data, k, mins, tf, rth_end)
     out.update({"t": T2, "o": O, "h": H, "l": L, "c": C, "v": V})
     out.pop("a", None)
     out["live"] = {**live, "from": T2[k + 1], "bars": added, "est": runs}
@@ -988,8 +1033,8 @@ def _add_live(data: dict) -> dict:
             return u + int(w - wall(u))
         coin = LIVE_PROXY.get(symbol)
         if coin:
-            if not session_open(symbol, lag=0):
-                return data
+            if not session_open(symbol):  # with the lag: the delayed feed is still ~10 min short of a close just passed
+                return data               # (splice_live keeps closed minutes out; shut markets do not ask the proxy)
             found = live_anchor(data, tf)
             if not found:
                 return data
@@ -998,6 +1043,7 @@ def _add_live(data: dict) -> dict:
                 anchor = anchor_from_1m(data if tf == "1m" else get_bars(symbol, "1m"))
             except Exception:
                 pass  # fall back to this timeframe's own last print
+            anchor = fresh_anchor(anchor, data, found[0], found[1], tf)  # an old copy would also ask for hours of proxy
             start = to_utc(anchor[0] if anchor else found[1]) - 300
             if now - start > MAX_PROXY_MINUTES * 60:
                 return data
@@ -1006,7 +1052,7 @@ def _add_live(data: dict) -> dict:
             ext = get_bars(symbol, "x1m")
             coin, proxy = STOCK_PROXY.get(symbol), []
             if coin:
-                end = data["t"][-1] + (day_close_sec(data["t"][-1], symbol) if tf == "1d" else INTERVAL_SEC[tf])
+                end = session_end(symbol, data["t"][-1], tf)
                 start = to_utc(end) - 300
                 if now - start <= MAX_PROXY_MINUTES * 60:
                     try:
@@ -1116,8 +1162,18 @@ def _collect():
 
 
 def _disk_path(symbol: str, tf: str) -> str:
-    safe = "".join(ch if ch.isalnum() or ch in "-._=^" else "_" for ch in symbol)
+    # one file per symbol: an unsafe character is percent-encoded, never folded onto another symbol's name
+    safe = urllib.parse.quote(symbol, safe="=^")
     return os.path.join(CACHE, tf, safe + ".json")
+
+
+STALE_RETRY = 20.0  # seconds before the provider is asked again after a failed read
+
+
+def _keep(hit: tuple, ttl: float) -> float:
+    """Seconds a held series answers for: the ttl, but a last good copy served after a failed read
+    only until the retry. Kept apart from the ttl, which jumps from 12 s to 1800 s when a session ends."""
+    return STALE_RETRY if hit[1].get("stale") else ttl
 
 
 def get_bars(symbol: str, tf: str) -> dict:
@@ -1131,14 +1187,14 @@ def get_bars(symbol: str, tf: str) -> dict:
     ttl = _ttl(symbol, tf)
     now = time.time()
     hit = _mem.get(key)
-    if hit and now - hit[0] < ttl:
+    if hit and now - hit[0] < _keep(hit, ttl):
         M_CACHE.inc(result="memory")
         return hit[1]
     with _locks_guard:
         lock = _locks.setdefault(key, threading.Lock())
     with lock:
         hit = _mem.get(key)
-        if hit and time.time() - hit[0] < ttl:
+        if hit and time.time() - hit[0] < _keep(hit, ttl):
             M_CACHE.inc(result="memory")  # another thread fetched it while this one waited
             return hit[1]
         path = _disk_path(symbol, tf)
@@ -1147,7 +1203,9 @@ def get_bars(symbol: str, tf: str) -> dict:
             try:
                 with open(path) as f:
                     disk = json.load(f)
-                if time.time() - disk.get("fetched", 0) < ttl:
+                if disk.get("symbol") != symbol:
+                    disk = None  # another symbol's file (names collided before they were encoded): not a copy of this one
+                elif time.time() - disk.get("fetched", 0) < ttl:
                     _mem[key] = (disk["fetched"], disk)
                     M_CACHE.inc(result="disk")
                     return disk
@@ -1160,7 +1218,7 @@ def get_bars(symbol: str, tf: str) -> dict:
             if old:
                 stale = dict(old)
                 stale["stale"] = True
-                _mem[key] = (time.time() - ttl + 20, stale)  # retry in ~20 s
+                _mem[key] = (time.time(), stale)  # asked again after STALE_RETRY (_keep)
                 M_CACHE.inc(result="stale")
                 return stale
             M_CACHE.inc(result="error")
@@ -1199,7 +1257,7 @@ def warm(symbol: str, tf: str) -> None:
             _side.submit(quietly, proxy_minutes, stock, int(us_last_close(now)) - 2 * 3600)  # before the last bar of any timeframe
         elif not extended_hours() and stock not in _proxy_cache:  # overnight and weekends, when proxy_ends reads the ends
             _side.submit(quietly, proxy_tail, stock)
-    elif future and not shut:
+    elif future and session_open(symbol):  # as _add_live: until the delayed feed has caught up with a close
         if tf != "1m":
             _side.submit(quietly, get_bars, symbol, "1m")
         _side.submit(quietly, proxy_minutes, future, int(now) - 3600)

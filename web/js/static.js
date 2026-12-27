@@ -11,7 +11,8 @@ const HL = 'https://api.hyperliquid.xyz/info';
 export const SEC = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '1d': 86400 };
 const STOCK_TYPES = ['EQUITY', 'ETF'];
 const MAX_PROXY_MINUTES = 15000;
-import { usLastClose, usHoliday, usEarlyClose, usCloseMin, dayCloseSec, futuresHalt } from './calendar.js';
+const ANCHOR_SLACK = 120; // seconds the shared 1-minute anchor may sit behind a chart's own newest print (server.py: fresh_anchor)
+import { usLastClose, usHoliday, usEarlyClose, usCloseMin, dayCloseSec, futuresHalt, weekday } from './calendar.js';
 
 const LAG_MIN = 20;
 
@@ -117,14 +118,45 @@ export function anchorFrom1m(m1) {
   return [T[k] + 60, C[k]];
 }
 
-export function mergeMinutes(data, k, mins, tf) {
+// When the regular session's last bar (starting at t) ends (server.py: session_end): the calendar's
+// close, not t plus the interval. Hourly stock bars sit on the 09:30 grid, so the last one holds half an hour.
+export function sessionEnd(symbol, t, tf) {
+  if (tf === '1d') return t + dayClose(symbol, t);
+  const end = t + SEC[tf], close = Math.floor(t / 86400) * 86400 + dayClose(symbol, t);
+  return t < close ? Math.min(end, close) : end;
+}
+// The shared 1-minute anchor, or null when that copy is behind the chart's own bars (server.py:
+// fresh_anchor): minutes projected from an old anchor would put the proxy's range into real bars.
+export function freshAnchor(anchor, data, k, own, tf) {
+  if (!anchor) return null;
+  const start = tf === '1d' ? data.t[k] - 6 * 3600 : data.t[k]; // where bar k begins (a trade date begins at 18:00)
+  const floor = data.meta.asof ? Math.max(start, own - ANCHOR_SLACK) : start;
+  return anchor[0] >= floor ? anchor : null;
+}
+
+// wall-clock time -> is that minute inside the instrument's regular session, the close excluded (server.py: _regular_fn)
+function regularFn(symbol) {
+  const w = worldSession(symbol), days = new Map();
+  return (wt) => {
+    const n = Math.floor(wt / 86400);
+    if (!days.has(n)) days.set(n, weekday(n) >= 5 || (!w && usHoliday(n)) ? null : w ? [w[1], w[2]] : [9 * 60 + 30, usCloseMin(n)]);
+    const span = days.get(n), m = Math.floor((wt - n * 86400) / 60);
+    return span !== null && span[0] <= m && m < span[1];
+  };
+}
+// With `origin`, samples from that time on sit on a grid starting there (the bars after a close inside bar k's interval)
+// except the minutes of a later regular session, which are on data's grid again (an old copy of the series under
+// current minutes: sessions close at the same minute of the hour, so one origin serves every stretch).
+export function mergeMinutes(data, k, mins, tf, origin = null) {
   const interval = SEC[tf], daily = tf === '1d';
+  const regular = origin !== null && !daily ? regularFn(data.symbol) : null;
   const T = data.t.slice(0, k + 1), O = data.o.slice(0, k + 1), H = data.h.slice(0, k + 1), L = data.l.slice(0, k + 1), C = data.c.slice(0, k + 1), V = data.v.slice(0, k + 1);
   const flags = [];
   let partial = false;
   for (const [wt, o0, h0, l0, c0, v, est] of mins) {
     const o = round(o0), h = round(h0), l = round(l0), c = round(c0);
-    const b = daily ? Math.floor((wt + 6 * 3600) / 86400) * 86400 : T[k] + Math.floor((wt - T[k]) / interval) * interval;
+    const g = origin !== null && wt >= origin && !(regular && regular(wt)) ? origin : T[k];
+    const b = daily ? Math.floor((wt + 6 * 3600) / 86400) * 86400 : g + Math.floor((wt - g) / interval) * interval;
     const last = T.length - 1;
     if (b <= T[last]) {
       H[last] = Math.max(H[last], h, c); L[last] = Math.min(L[last], l, c); C[last] = c; V[last] += v;
@@ -148,14 +180,15 @@ export function spliceLive(data, minutes, symbol, tf, coin, now, anchor = null) 
   const found = liveAnchor(data, tf);
   if (!found || !minutes.length) return data;
   const [k, own] = found;
-  const [at, price] = anchor || [own, data.c[k]];
+  const [at, price] = freshAnchor(anchor, data, k, own, tf) || [own, data.c[k]];
   const wall = wallFn(data.meta.tz);
   const pm = minutes.map(([u, o, h, l, c]) => [wall(u), o, h, l, c, u]);
   let i = -1;
   for (let j = 0; j < pm.length; j++) { if (pm[j][0] <= at - 1) i = j; else break; }
   if (i < 0 || at - 1 - pm[i][0] > 180 || !pm[i][4]) return data;
   const ratio = price / pm[i][4];
-  const mins = pm.slice(i + 1).filter((m) => sessionOpen(symbol, m[5], 0)).map(([wt, o, h, l, c]) => [wt, ratio * o, ratio * h, ratio * l, ratio * c, 0, true]);
+  const first = tf === '1d' ? data.t[k] - 6 * 3600 : data.t[k]; // nothing from before bar k may fold into it
+  const mins = pm.slice(i + 1).filter((m) => m[0] >= first && sessionOpen(symbol, m[5], 0)).map(([wt, o, h, l, c]) => [wt, ratio * o, ratio * h, ratio * l, ratio * c, 0, true]);
   const { cols, partial, added, runs } = mergeMinutes(data, k, mins, tf);
   if (!partial && !added) return data;
   const out = { ...data, ...cols };
@@ -189,7 +222,7 @@ export function spliceExt(data, ext, proxy, tf, coin, now) {
   const T = data.t;
   if (!T.length) return data;
   const k = T.length - 1, daily = tf === '1d', wall = wallFn(data.meta.tz);
-  const rthEnd = daily ? T[k] + dayClose(data.symbol, T[k]) : T[k] + SEC[tf];
+  const rthEnd = sessionEnd(data.symbol, T[k], tf);
   const rows = [];
   for (let i = 0; i < ext.t.length; i++) if (ext.t[i] >= rthEnd) rows.push([ext.t[i], ext.o[i], ext.h[i], ext.l[i], ext.c[i], ext.v[i]]);
   const pw = proxy.map(([u, o, h, l, c]) => [wall(u), o, h, l, c]);
@@ -202,7 +235,7 @@ export function spliceExt(data, ext, proxy, tf, coin, now) {
     if (p && p[4]) live.ratio = Number((tail[4] / p[4]).toFixed(6));
   }
   if (daily) return { ...data, live: { ...live, from: null, bars: 0, est: [] } };
-  const { cols, added, runs } = mergeMinutes(data, k, mins, tf);
+  const { cols, added, runs } = mergeMinutes(data, k, mins, tf, rthEnd);
   const out = { ...data, ...cols };
   delete out.a;
   out.live = { ...live, from: cols.t[k + 1], bars: added, est: runs };
@@ -462,12 +495,26 @@ function warm(symbol, tf, ix, now) {
   if (ix.stocks[symbol] && shut) {
     quiet(loadFile('x1m', symbol));
     if (tf !== '1d') quiet(proxyMinutes(ix.stocks[symbol], usLastClose(wallFn()(now)) - tzOffset('America/New_York', now) - 7200 - 3600)); // the hour: a clock change in between
-  } else if (ix.live[symbol] && !shut) {
+  } else if (ix.live[symbol] && fillOpen(symbol, ix, now)) { // as addLive: until the delayed feed has caught up with a close
     if (tf !== '1m') quiet(loadFile('1m', symbol));
     quiet(proxyMinutes(ix.live[symbol], now - 3600));
   }
 }
 const EMPTY = { t: [], o: [], h: [], l: [], c: [], v: [] };
+// A future's delayed feed is still ~10 minutes short of a close just passed: its estimate stays until the
+// lag has run out (server.py: _add_live). Stocks switch to their extended-hours prints at the close itself.
+const fillOpen = (symbol, ix, now) => sessionOpen(symbol, now, ix.live[symbol] ? LAG_MIN : 0);
+// A shut market whose snapshot (last print at wall-clock `own`) stops inside the session that has just ended.
+// The server reads the feed again every few seconds and can go by the clock; a published snapshot is replaced
+// when the next build lands, so here the estimate stays until the snapshot itself has reached the close.
+// Not when the market has opened again since: that copy is days old, and a shut market does not ask for days.
+function shortOfClose(symbol, own, now, toUtc) {
+  const first = toUtc(Math.ceil(own / 60) * 60); // the first whole minute the snapshot has not got
+  if (now - first > 5 * 86400 || !sessionOpen(symbol, first, 0)) return false;
+  let open = false; // back from now in steps shorter than any break: shut, then open all the way to `first`
+  for (let u = Math.floor(now / 60) * 60 - 900; u > first; u -= 900) { if (sessionOpen(symbol, u, 0)) open = true; else if (open) return false; }
+  return true;
+}
 
 async function addLive(data, ix) {
   const symbol = data.symbol, tf = data.tf, now = Date.now() / 1000;
@@ -476,12 +523,13 @@ async function addLive(data, ix) {
   try {
     const wall = wallFn(data.meta.tz);
     const toUtc = (w) => { const u = Math.floor(w - (wall(now) - now)); return u + Math.floor(w - wall(u)); }; // by the offset then, not now: the clocks may have changed over the weekend
-    if (sessionOpen(symbol, now, 0)) {
+    const found = coin ? liveAnchor(data, tf) : null;
+    if (sessionOpen(symbol, now, 0) || (ix.live[symbol] && found && shortOfClose(symbol, found[1], now, toUtc))) {
       // the snapshot is minutes old: project the stretch since its last exchange print
-      const found = coin && liveAnchor(data, tf);
       if (!found) return data;
       let anchor = null;
       try { anchor = anchorFrom1m(tf === '1m' ? data : await loadFile('1m', symbol)); } catch { /* use this timeframe's own last print */ }
+      anchor = freshAnchor(anchor, data, found[0], found[1], tf); // an old copy would also ask for hours of proxy
       const start = toUtc(anchor ? anchor[0] : found[1]) - 300;
       if (now - start > MAX_PROXY_MINUTES * 60) return data;
       return spliceLive(data, await proxyMinutes(coin, start), symbol, tf, coin, now, anchor);
@@ -491,7 +539,7 @@ async function addLive(data, ix) {
       let ext = EMPTY, proxy = [];
       if (!coin && !(ix.by.get(symbol) || { tfs: [] }).tfs.includes('x1m')) return data; // no extended prints kept and nothing to project from
       try { ext = await loadFile('x1m', symbol); } catch { /* none in the snapshot */ }
-      const end = data.t[data.t.length - 1] + (tf === '1d' ? dayClose(symbol, data.t[data.t.length - 1]) : SEC[tf]), start = toUtc(end) - 300;
+      const end = sessionEnd(symbol, data.t[data.t.length - 1], tf), start = toUtc(end) - 300;
       if (coin && now - start <= MAX_PROXY_MINUTES * 60) { try { proxy = tf === '1d' ? await proxyEnds(coin, toUtc(Math.max(end, ext.t.length ? ext.t[ext.t.length - 1] + 60 : 0))) : await proxyMinutes(coin, start); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
       return spliceExt(data, ext, proxy, tf, coin, now);
     }

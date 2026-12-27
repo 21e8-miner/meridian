@@ -49,14 +49,15 @@ function world() {
     log: [], mainUp: true, dataUp: true, packBroadFails: false,
     main: { gen: 1000, files: { '1d/SPY': series('SPY', [1, 2, 3]), '1h/AAL': series('AAL', [7, 8], '1h') } },
     data: { gen: 500, files: { '1d/AAL': series('AAL', [10, 11, 12]), '5m/AAL': series('AAL', [10, 10.5], '5m') } },
-    extra: [],
+    extra: [], live: {}, stocks: {}, rows: [], hl: () => [],
   };
   const cat = (site) => site === w.main
-    ? { gz: 1, live: {}, stocks: {}, shards: [{ base: DSITE }], symbols: [{ symbol: 'SPY', tfs: ['1d'], tier: 1 }, { symbol: 'AAL', tfs: ['1h'], tier: 3 }, ...w.extra.map((s) => ({ symbol: s, tfs: ['1d'], tier: 2 }))], file: Object.fromEntries(['SPY', 'AAL', ...w.extra].map((s) => [s, s])) }
+    ? { gz: 1, live: w.live, stocks: w.stocks, shards: [{ base: DSITE }], symbols: [{ symbol: 'SPY', tfs: ['1d'], tier: 1 }, { symbol: 'AAL', tfs: ['1h'], tier: 3 }, ...w.rows, ...w.extra.map((s) => ({ symbol: s, tfs: ['1d'], tier: 2 }))], file: Object.fromEntries(['SPY', 'AAL', ...w.rows.map((r) => r.symbol), ...w.extra].map((s) => [s, s])) }
     : { gz: 1, symbols: [{ symbol: 'AAL', tfs: ['5m', '1d'], tier: 3 }], file: { AAL: 'AAL' } };
   const json = (v) => ({ ok: true, status: 200, json: async () => v, arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(v)).buffer });
   const miss = (status = 404) => ({ ok: false, status, json: async () => { throw new Error('no body'); }, arrayBuffer: async () => new ArrayBuffer(0) });
-  w.fetch = async (url) => {
+  w.fetch = async (url, opts) => {
+    if (String(url) === 'https://api.hyperliquid.xyz/info') { const q = JSON.parse(opts.body).req; w.log.push(`HL:${q.coin}:${q.startTime / 1000}`); return json(w.hl(q).filter((c) => c.t >= q.startTime && c.t <= q.endTime)); } // the live market's candles
     const u = String(url), isData = u.startsWith(DSITE), site = isData ? w.data : w.main, path = (isData ? u.slice(DSITE.length) : u).split('?')[0];
     w.log.push((isData ? 'D:' : 'M:') + path);
     if (!(isData ? w.dataUp : w.mainUp)) throw new TypeError('Failed to fetch');
@@ -64,7 +65,7 @@ function world() {
     if (path === 'data/catalog.json') return json(cat(site));
     if (path === 'data/pack.json') return json({ generated: w.main.gen, s: { SPY: { d0: 1, dd: [], c: [3], dv: 9 } } });
     if (path === 'data/pack-broad.json') return isData && !w.packBroadFails ? json({ generated: w.data.gen, s: { AAL: { d0: 1, dd: [], c: [12], dv: 4 } } }) : miss(isData ? 503 : 404);
-    const m = /^data\/(\w+)\/(.+)\.json\.gz$/.exec(path), f = m && site.files[`${m[1]}/${m[2]}`];
+    const m = /^data\/(\w+)\/(.+)\.json\.gz$/.exec(path), f = m && site.files[`${m[1]}/${decodeURIComponent(m[2])}`];
     if (m && !f && w.extra.includes(m[2]) && m[1] === '1d' && !isData) { const b = gzipSync(JSON.stringify(series(m[2], [1, 2]))); return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) }; }
     if (!f) return miss();
     const b = gzipSync(JSON.stringify(f));
@@ -124,6 +125,67 @@ try {
     await S.init();
     const r = await S.batch(w.extra, '1d', 0, false);
     check('memory: after reading 900 series the page keeps at most 600 decoded ones, and can still read any of them', Object.keys(r.bars).length === 900 && S.cachedSeries() <= 600 && S.cachedSeries() >= 500 && (await S.bars('X3', '1d', false)).c.join() === '1,2');
+  }
+  // the live fill on the shared page (static.js: addLive), at a fixed time; 2026-11-17 is a Tuesday in EST
+  {
+    const W = (h, m = 0) => Date.UTC(2026, 10, 17, h, m) / 1000, U = (wall) => wall + 5 * 3600; // exchange wall-clock seconds, and back to UTC
+    const fut = (ts, closes, asof, tf = '5m') => ({ symbol: 'NQ=F', tf, t: ts, o: closes, h: closes.map((c) => c + 1), l: closes.map((c) => c - 1), c: closes, v: ts.map(() => 10), meta: { tz: 'America/New_York', type: 'FUTURE', asof }, fetched: 1 });
+    const candles = (from, n, f) => Array.from({ length: n }, (_, k) => { const [o, h, l, c] = f(k); return { t: (from + 60 * k) * 1000, o: String(o), h: String(h), l: String(l), c: String(c), v: '1' }; });
+    const realNow = Date.now, warn = console.warn;
+    const page = async (name, setup, now) => { const w = world(); setup(w); globalThis.fetch = w.fetch; Date.now = () => now * 1000; const S = await import('../web/js/static.js?scenario=' + name); await S.init(); return [S, w]; };
+    const hl = (w) => w.log.filter((x) => x.startsWith('HL:'));
+    console.warn = () => {};
+    try {
+      // a future minutes after its 17:00 close: the delayed feed is still short of it, so the estimate stays
+      const late = (w) => { w.live = { 'NQ=F': 'xyz:XYZ100' }; w.rows = [{ symbol: 'NQ=F', tfs: ['5m'], tier: 1 }]; w.main.files['5m/NQ=F'] = fut([W(16, 40), W(16, 45), W(16, 50)], [20000, 20000, 20000], U(W(16, 54)) + 30);
+        w.hl = () => candles(U(W(16, 0)), 100, (k) => [20100 + k, 20101 + k, 20099 + k, 20101 + k]).filter((c) => c.t <= Date.now()); };
+      const res = [];
+      for (const [name, now] of [['close-1', U(W(16, 59))], ['close0', U(W(17, 0))], ['close5', U(W(17, 5))], ['close9', U(W(17, 9))]]) { const [S] = await page(name, late, now); res.push(await S.bars('NQ=F', '5m')); }
+      check('futures, minutes after the 17:00 close: the estimate bar of 16:55 stays on the chart, and nothing is estimated inside the break',
+        res.every((r) => r.live && r.t[r.t.length - 1] === W(16, 55)) && res[2].c[res[2].c.length - 1] === res[1].c[res[1].c.length - 1] && res[2].c[res[2].c.length - 1] > 20000, JSON.stringify(res.map((r) => [(r.t[r.t.length - 1] - W(16, 50)) / 60, r.c[r.c.length - 1], !!r.live])));
+      // a snapshot published after the lag has run out, with the whole session in it (last trade 16:59:59)
+      const full = (w) => { late(w); w.main.files['5m/NQ=F'] = fut([W(16, 45), W(16, 50), W(16, 55)], [20000, 20000, 20000], U(W(17, 0)) - 1); };
+      const [S2, w2] = await page('close25', full, U(W(17, 25))), r2 = await S2.bars('NQ=F', '5m');
+      const [S3, w3] = await page('weekend', late, U(W(12, 0)) + 4 * 86400), r3 = await S3.bars('NQ=F', '5m'); // Saturday noon
+      const [S3b] = await page('close5-full', full, U(W(17, 5))), r3b = await S3b.bars('NQ=F', '5m');
+      check('futures: once the feed has caught up, and at the weekend, the live market is not asked at all', !r2.live && r2.t.length === 3 && hl(w2).length === 0 && !r3.live && hl(w3).length === 0 && !r3b.live && r3b.t.length === 3, JSON.stringify([hl(w2), hl(w3), !!r3b.live]));
+      // the published snapshot is rebuilt every quarter of an hour or so: one read at 17:04 is still short of the close when the lag runs out
+      const gap = [];
+      for (const [name, now] of [['close19', U(W(17, 19))], ['close25-short', U(W(17, 25))], ['close40', U(W(17, 40))], ['reopen', U(W(18, 30))]]) { const [S, w] = await page(name, (x) => { late(x); x.hl = () => candles(U(W(16, 0)), 160, (k) => [20100 + k, 20101 + k, 20099 + k, 20101 + k]).filter((c) => c.t <= Date.now()); }, now); gap.push([await S.bars('NQ=F', '5m'), hl(w).length]); }
+      check('futures, a snapshot still short of the close after the lag has run out: the 16:55 estimate stays until a snapshot that reaches the close is read, the same one at 17:19, 17:25 and 17:40',
+        gap.slice(0, 3).every(([r, n]) => r.live && r.live.kind === 'fill' && n > 0 && r.t.length === 4 && r.t[3] === W(16, 55) && r.c[3] === gap[0][0].c[3]) && gap[0][0].c[3] > 20000, JSON.stringify(gap.map(([r, n]) => [(r.t[r.t.length - 1] - W(16, 50)) / 60, r.c[r.c.length - 1], !!r.live, n])));
+      check('futures, the same snapshot once the evening session has opened: filled on from its last print, across the break and with nothing inside it',
+        gap[3][0].live && gap[3][0].t.slice(3).join() === [W(16, 55), W(18, 0), W(18, 5), W(18, 10), W(18, 15), W(18, 20), W(18, 25), W(18, 30)].join(), JSON.stringify(gap[3][0].t.slice(3).map((t) => (t - W(17, 0)) / 60)));
+      const fri = (w) => { late(w); w.main.files['5m/NQ=F'] = fut([W(16, 40), W(16, 45), W(16, 50)].map((t) => t + 3 * 86400), [20000, 20000, 20000], U(W(16, 54)) + 30 + 3 * 86400);
+        w.hl = () => candles(U(W(16, 0)) + 3 * 86400, 100, (k) => [20100 + k, 20101 + k, 20099 + k, 20101 + k]); };
+      const [S3c] = await page('weekend-short', fri, U(W(12, 0)) + 4 * 86400), r3c = await S3c.bars('NQ=F', '5m');
+      check('futures, Saturday, a snapshot short of Friday\'s close: the last minutes of the week are still on the chart', r3c.live && r3c.t.length === 4 && r3c.t[3] === W(16, 55) + 3 * 86400 && r3c.c[3] > 20000, JSON.stringify([r3c.t.length, !!r3c.live]));
+      // the same rule for hourly bars built from minutes (mergeMinutes): an old copy of the hourly series under current minutes
+      { const S = await import('../web/js/static.js'), M0 = W(9, 30) - 86400, c16 = W(16, 0);
+        const hs = { symbol: 'NVDA', tf: '1h', t: Array.from({ length: 7 }, (_, i) => M0 + 3600 * i), o: Array(7).fill(100), h: Array(7).fill(100.5), l: Array(7).fill(99.5), c: Array(7).fill(100), v: Array(7).fill(1000), meta: { tz: 'America/New_York', type: 'EQUITY' }, fetched: 1 };
+        const rows = [...Array.from({ length: 30 }, (_, i) => [W(9, 0) + 60 * i, 101, 101.1, 100.9, 101, 10]), ...Array.from({ length: 390 }, (_, i) => [W(9, 30) + 60 * i, 105, 105.1, 104.9, 105, 1000]), ...Array.from({ length: 10 }, (_, i) => [c16 + 60 * i, 106, 106.1, 105.9, 106, 10])];
+        const ext = Object.fromEntries('tohlcv'.split('').map((key, i) => [key, rows.map((r) => r[i])]));
+        const o = S.spliceExt(hs, ext, [], '1h', null, U(W(16, 12)));
+        check('an old hourly copy under current minutes: the next session\'s bars start at 09:30 ... 15:30, the pre-market before and the after-hours after in bars of their own',
+          o.t.slice(7).join() === [W(9, 0), ...Array.from({ length: 7 }, (_, i) => W(9, 30) + 3600 * i), c16].join() && o.v.slice(7).join() === [300, 60000, 60000, 60000, 60000, 60000, 60000, 30000, 100].join() && o.l[8] === 104.9, JSON.stringify([o.t.slice(7).map((t) => (t - c16) / 3600), o.v.slice(7)])); }
+      // a 1-minute file that ends long before the chart's own bars (an older copy): its anchor is not used
+      const old = (w) => { w.live = { 'NQ=F': 'xyz:XYZ100' }; w.rows = [{ symbol: 'NQ=F', tfs: ['1m', '5m'], tier: 1 }];
+        w.main.files['5m/NQ=F'] = fut([W(13, 50), W(13, 55), W(14, 0)], [20000, 20000, 20000], U(W(14, 4)) + 10);
+        w.main.files['1m/NQ=F'] = fut([W(12, 27), W(12, 28), W(12, 29)], [20000, 20000, 20000], U(W(12, 30)) + 30, '1m');
+        w.hl = () => candles(U(W(12, 20)), 115, (k) => [20100, 20100, k >= 20 && k < 30 ? 19800 : 20095, 20100]); }; // a dip from 12:40 to 12:50
+      const [S4, w4] = await page('old-anchor', old, U(W(14, 14))), r4 = await S4.bars('NQ=F', '5m');
+      check('an old 1-minute copy: the 14:00 bar keeps its low, the fill starts at the chart\'s own last print, and two hours of the live market are not asked for',
+        r4.live && r4.live.anchor === W(14, 4) + 10 && Math.min(...r4.l) >= 19990 && r4.t[2] === W(14, 0) && hl(w4).every((x) => Number(x.split(':').pop()) >= U(W(13, 0))), JSON.stringify([r4.l.slice(0, 3), r4.live && r4.live.anchor, hl(w4)]));
+      // an hourly stock chart after the close: the provider's last hourly bar starts at 15:30 and holds half an hour
+      const hourly = (prints) => (w) => { w.stocks = { NVDA: 'xyz:NVDA' }; w.rows = [{ symbol: 'NVDA', tfs: ['1h', 'x1m'], tier: 1 }];
+        w.main.files['1h/NVDA'] = { symbol: 'NVDA', tf: '1h', t: [W(14, 30), W(15, 30)], o: [99.5, 99.8], h: [100, 100.2], l: [99.4, 99.7], c: [99.8, 100], v: [500, 900], meta: { tz: 'America/New_York', type: 'EQUITY' }, fetched: 1 };
+        w.main.files['x1m/NVDA'] = { symbol: 'NVDA', tf: 'x1m', t: prints.map((p) => p[0]), o: prints.map((p) => p[1]), h: prints.map((p) => p[2]), l: prints.map((p) => p[3]), c: prints.map((p) => p[4]), v: prints.map((p) => p[5]), meta: { tz: 'America/New_York', type: 'EQUITY' }, fetched: 1 };
+        w.hl = () => candles(U(W(13, 0)), 230, (k) => (k < 185 ? [200, 200, 200, 200] : [220, 220, 220, 220])); }; // the proxy rises 10% at 16:05
+      const [S5] = await page('hourly', hourly([[W(16, 0), 100.5, 100.6, 100.4, 100.5, 50000], [W(16, 5), 104, 112.1, 104, 112, 100000], [W(16, 20), 108, 108.1, 107.9, 108, 55000], [W(16, 31), 108, 108.1, 107.9, 108, 100000]]), U(W(16, 47))), r5 = await S5.bars('NVDA', '1h');
+      check('hourly stock chart after the close: the prints from 16:00 to 16:30 are on it, in a bar that starts at 16:00', r5.t.join() === [W(14, 30), W(15, 30), W(16, 0)].join() && r5.h[2] === 112.1 && r5.v[2] === 305000 && r5.h[1] === 100.2 && r5.live.from === W(16, 0), JSON.stringify([r5.t.map((t) => (t - W(16, 0)) / 60), r5.h, r5.v]));
+      const [S6] = await page('hourly-est', hourly([]), U(W(16, 30))), r6 = await S6.bars('NVDA', '1h');
+      check('hourly stock chart, no prints: the estimate is scaled from the proxy at the close (16:00), not half an hour after it', r6.live && Math.abs(r6.live.price - 110) < 1e-6 && r6.t[2] === W(16, 0), JSON.stringify(r6.live));
+    } finally { Date.now = realNow; console.warn = warn; }
   }
   // world markets keep their own hours
   {

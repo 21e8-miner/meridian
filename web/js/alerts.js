@@ -1,6 +1,6 @@
 // Alerts (price level, drawn line, rule set) and paper bots. Checked once a minute while the app is open;
 // price and line alerts on a symbol that follows a live market (a coin's exchange, or Hyperliquid) are also checked on every trade.
-import { h, add, clear, store, bus, toast, uid, fmtPrice, fmtStamp, fmtPct } from './util.js';
+import { h, add, clear, store, bus, toast, uid, fmtPrice, fmtStamp, fmtPct, lineValue } from './util.js';
 import { getBars, tfLabel, TFS, isIntraday } from './data.js';
 import { ruleBuilder, evalRuleset, requiredTfs, usesVolume, describeRuleset, newRuleset, cmp, ind, num } from './conditions.js';
 import { prepare, simulate } from './sim.js';
@@ -29,7 +29,9 @@ export const peek = () => ({ list, log, watch }); // for tests
 
 export const priceLevels = (symbol) => list.filter((a) => a.active && a.kind === 'price' && a.symbol === symbol).map((a) => ({ price: a.price, label: '' }));
 export function addPriceAlert(symbol, price) { list.unshift({ id: uid(), kind: 'price', symbol, price: Number(price), active: true, side: null, created: Date.now() }); persist(); tick(); }
-export function addLineAlert(symbol, tf, d) { list.unshift({ id: uid(), kind: 'line', symbol, tf, type: d.type, pts: d.pts.map((p) => ({ ...p })), active: true, side: null, created: Date.now() }); persist(); tick(); }
+// `log`: the panel was on a log scale, where the drawn line is straight in log-price. The alert keeps the
+// scale it was made on: switching the panel's scale later moves the line on screen, not the alert.
+export function addLineAlert(symbol, tf, d, log = false) { list.unshift({ id: uid(), kind: 'line', symbol, tf, type: d.type, pts: d.pts.map((p) => ({ ...p })), log: !!log && d.type !== 'hline', active: true, side: null, created: Date.now() }); persist(); tick(); }
 export function addRuleAlert(symbol, tf, rs, repeat) { list.unshift({ id: uid(), kind: 'rules', symbol, tf, rs: JSON.parse(JSON.stringify(rs)), repeat: !!repeat, active: true, lastT: null, created: Date.now() }); persist(); tick(); }
 export function addBot(b) { bots.unshift({ id: uid(), active: true, seen: 0, created: Date.now(), ...b }); persist(); tick(); }
 
@@ -75,19 +77,8 @@ export function onTick(coin, px, atMs, candle) {
   if (changed) persist();
 }
 
-function idxOfT(bars, t) {
-  const T = bars.t, n = T.length, dt = n > 1 ? T[n - 1] - T[n - 2] : 86400;
-  if (t <= T[0]) return (t - T[0]) / dt;
-  if (t >= T[n - 1]) return n - 1 + (t - T[n - 1]) / dt;
-  let lo = 0, hi = n - 1;
-  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= t) lo = m; else hi = m; }
-  return lo + (t - T[lo]) / (T[hi] - T[lo]);
-}
-function lineLevel(a, bars) {
-  if (a.type === 'hline') return a.pts[0].p;
-  const i1 = idxOfT(bars, a.pts[0].t), i2 = idxOfT(bars, a.pts[1].t), n = bars.t.length;
-  return i1 === i2 ? a.pts[0].p : a.pts[0].p + ((a.pts[1].p - a.pts[0].p) * (n - 1 - i1)) / (i2 - i1);
-}
+// The drawn line's price at the newest bar, by the chart's own geometry (util.js) and on the scale it was drawn on.
+const lineLevel = (a, bars) => lineValue(bars.t, a, bars.t.length - 1, a.log);
 
 export async function tick() {
   if (busy) { again = true; return; } // something was added mid-check: check once more after it
@@ -194,7 +185,7 @@ function drawForm() {
 }
 function describe(a) {
   if (a.kind === 'price') return `Price crosses ${fmtPrice(a.price)}`;
-  if (a.kind === 'line') return `Price crosses drawn ${a.type === 'hline' ? 'level' : 'line'} (${tfLabel(a.tf)})${a.level ? ' · now at ' + fmtPrice(a.level) : ''}`;
+  if (a.kind === 'line') return `Price crosses drawn ${a.type === 'hline' ? 'level' : 'line'} (${tfLabel(a.tf)}${a.log ? ', log scale' : ''})${a.level ? ' · now at ' + fmtPrice(a.level) : ''}`;
   return `${tfLabel(a.tf)} · ${describeRuleset(a.rs, a.tf)}${a.repeat ? ' · repeating' : ''}`;
 }
 function draw() {

@@ -24,6 +24,7 @@ const run = {
   marketDay: (a) => S.marketDay(...a),
   sessionOpen: (a) => S.sessionOpen(...a), hlCoin: (a) => S.hlCoin(...a), round: (a) => S.round(...a),
   liveAnchor: (a) => S.liveAnchor(...a), anchorFrom1m: (a) => S.anchorFrom1m(...a),
+  sessionEnd: (a) => S.sessionEnd(...a), freshAnchor: (a) => S.freshAnchor(...a),
   spliceLive: (a) => S.spliceLive(...a), spliceExt: (a) => S.spliceExt(...a),
   stockMinutes: (a) => S.stockMinutes(...a), mergeMinutes: (a) => S.mergeMinutes(...a), parseHl: (a) => S.parseHl(...a),
   decode: (a) => S.decodeSeries(...a),

@@ -3,7 +3,7 @@
 import { h, add, clear, store, toast, menu, modal, lineChart, downloadText, toCsv, fmtPct, fmtNum, fmtPrice, fmtStamp, fmtIso, fmtIsoTime } from './util.js';
 import { TFS, tfLabel, isIntraday, universes } from './data.js';
 import { IND, defaultParams } from './ta.js';
-import { ruleBuilder, describeRuleset, cmp, price, num, ind, newRuleset } from './conditions.js';
+import { ruleBuilder, describeRuleset, sweepValues, cmp, price, num, ind, newRuleset } from './conditions.js';
 import { prepare, simulate } from './sim.js';
 import { yearly, knobs, getPath, setPath, sweep, splitAudit, monteCarlo, costSensitivity } from './research.js';
 import { api } from './api.js';
@@ -261,17 +261,20 @@ function sweepDialog() {
     h('div', { class: 'modal-foot' }, h('button', { class: 'primary', onclick: go }, 'Run sweep'))));
 }
 
-async function runSweep(k, values) {
+async function runSweep(k, typed) {
+  // rows are the settings as run: a length outside its range, or a fraction of a whole one, is not a row of its own
+  const values = sweepValues(cfg, k, typed), merged = typed.length - values.length;
   clear(resEl); resEl.append(h('div', { class: 'empty' }, `Sweeping ${values.length} values…`));
   try {
     const c = JSON.parse(JSON.stringify(cfg)), { base, byTf } = await prepare(c.symbol, c);
     await new Promise((r) => setTimeout(r, 20));
-    const sw = sweep(base, byTf, c, k, values), intr = isIntraday(c.tf), n = base.t.length, now = Number(getPath(c, k.path));
+    const sw = sweep(base, byTf, c, k, values), intr = isIntraday(c.tf), n = base.t.length, now = sweepValues(c, k, [Number(getPath(c, k.path))])[0];
     const bestIs = sw.rows.reduce((a, b) => (b.is.net > a.is.net ? b : a)), rank = sw.rows.slice().sort((a, b) => b.oos.net - a.oos.net).indexOf(bestIs) + 1;
     clear(resEl);
     const canvas = h('canvas', { class: 'plot' });
     add(resEl,
-      h('div', { class: 'row' }, h('h2', null, `Sweep · ${k.label}`), h('span', { class: 'muted' }, `${c.symbol} · ${tfLabel(c.tf)} · ${values.length} values`)),
+      h('div', { class: 'row' }, h('h2', null, `Sweep · ${k.label}`), h('span', { class: 'muted' }, `${c.symbol} · ${tfLabel(c.tf)} · ${values.length} value${values.length === 1 ? '' : 's'}`)),
+      merged ? h('p', { class: 'hint' }, `${merged} of the ${typed.length} values asked for would run as a setting already listed (outside the setting’s range, or not a whole number), so ${merged === 1 ? 'it is' : 'they are'} not repeated.`) : null,
       h('p', { class: 'hint' }, `In-sample ${fmtStamp(base.t[sw.from], intr)} → ${fmtStamp(base.t[sw.split - 1], intr)} (buy & hold ${fmtPct(sw.bhIs, 1)}). Out-of-sample ${fmtStamp(base.t[sw.split], intr)} → ${fmtStamp(base.t[n - 1], intr)} (buy & hold ${fmtPct(sw.bhOos, 1)}).`),
       h('div', { class: 'cards' },
         stat('Best in-sample value', String(bestIs.v), `in-sample ${fmtPct(bestIs.is.net, 1)}`),

@@ -1,6 +1,9 @@
 // node tests/engine.mjs — backtest engine, rule evaluation, simulation glue, yearly table, sweep.
 import { runBacktest, summarize } from '../web/js/engine.js';
-import { evalRuleset, evalCond, cmp, price, num, ind, newRuleset } from '../web/js/conditions.js';
+import { evalRuleset, evalCond, cmp, price, num, ind, newRuleset, requiredTfs, describeCond, describeRuleset, operandLabel, condTf, usedParam, sweepValues, unusedTagNote, ruleBuilder } from '../web/js/conditions.js';
+import { formatRuleset, parseRuleset } from '../web/js/formula.js';
+import { compile } from '../web/js/studio.js';
+import { registerIndicator, highest, atr, roc, indLabel } from '../web/js/ta.js';
 import { aggregate, adjust } from '../web/js/data.js';
 import { simulate } from '../web/js/sim.js';
 import { yearly, knobs, sweep, getPath, setPath, splitAudit, monteCarlo, costSensitivity } from '../web/js/research.js';
@@ -60,6 +63,68 @@ const c = { tf: '1d', years: '5', side: 'long', entry, exit, stopPct: 0, targetP
 { const s = summarize(d, runBacktest(d, F, F, {})); check('no trades: zero return, no NaN in headline numbers', s.netPct === 0 && s.maxDD === 0 && s.trades === 0 && s.exposure === 0); }
 // ── settings cannot reach into the future ──
 { const c2 = cut(d, n - 40); let good = true; for (const [id, bad] of [['roc', { len: -5 }], ['mom', { len: -5 }], ['chg', { len: -3 }], ['ichimoku', { shift: -26 }], ['sma', { len: 0 }], ['rsi', { len: 2.6 }], ['donchian', { len: 1e9 }]]) { const a = calcIndicator(id, d, bad), b = calcIndicator(id, c2, bad); for (const k of Object.keys(b)) for (let i = 0; i < c2.t.length; i++) { const x = a[k][i], y = b[k][i]; if ((x === x || y === y) && Math.abs(x - y) > 1e-9) good = false; } } check('out-of-range settings are clamped, not run', good && cleanParams(IND.get('roc'), { len: -5 }).len === 1 && cleanParams(IND.get('rsi'), { len: 2.6 }).len === 3 && cleanParams(IND.get('bb'), { mult: 2.5 }).mult === 2.5 && cleanParams(IND.get('vwap'), { anchor: 'nope' }).anchor === 'session'); }
+// ── custom indicators (Indicator Studio): settings as typed, and no way to read later bars ──
+const custom = (id, code) => { const def = compile({ id, name: id, code }); registerIndicator(def); return def; };
+{ const code = (opts) => `overlay(); const len = input('Length', 22${opts}); const mult = input('ATR multiple', 3); const hh = ta.highest(high, len), a = ta.atr(len); plot(hh.map((v, i) => v - mult * a[i]));`;
+  const def = custom('t-chand', code('')), at = (p) => calcIndicator(def.id, d, p).p0[n - 1], want = highest(d.h, 22)[n - 1] - 2.5 * atr(d, 22)[n - 1];
+  check('custom input with a whole default keeps a fractional setting', near(at({ Length: 22, 'ATR multiple': 2.5 }), want, 1e-12) && at({ Length: 22, 'ATR multiple': 2.5 }) !== at({ Length: 22, 'ATR multiple': 3 }) && cleanParams(def, { 'ATR multiple': 2.5 })['ATR multiple'] === 2.5, `${at({ Length: 22, 'ATR multiple': 2.5 })} vs ${want}`);
+  const five = [2, 2.5, 3, 3.5, 4].map((m) => at({ Length: 22, 'ATR multiple': m }));
+  check('a sweep of a fractional custom input runs every value it lists', new Set(five).size === 5 && sweepValues({ entry: { conds: [cmp(price('close'), 'gt', ind(def.id))] } }, { path: ['entry', 'conds', 0, 'b', 'params', 'ATR multiple'] }, [2, 2.5, 3, 3.5, 4]).length === 5);
+  const whole = custom('t-chand-whole', code(', { step: 1, min: 1, max: 60 }')), lbl = (p) => indLabel(whole, p);
+  check('input(name, def, { step, min, max }) opts in to whole numbers and bounds, and the label shows the value used', whole.params[0].step === 1 && whole.params[0].min === 1 && whole.params[0].max === 60 && def.params[1].min === undefined && def.params[1].step === 'any'
+    && lbl({ Length: 22.6, 'ATR multiple': 2.5 }) === 't-chand-whole(23, 2.5)' && lbl({ Length: -4, 'ATR multiple': 3 }) === 't-chand-whole(1, 3)' && lbl({ Length: 500, 'ATR multiple': 3 }) === 't-chand-whole(60, 3)'
+    && near(calcIndicator(whole.id, d, { Length: 22.6, 'ATR multiple': 2.5 }).p0[n - 1], highest(d.h, 23)[n - 1] - 2.5 * atr(d, 23)[n - 1], 1e-12)
+    && near(whole.calc(d, { Length: 500, 'ATR multiple': 3 }).p0[n - 1], highest(d.h, 60)[n - 1] - 3 * atr(d, 60)[n - 1], 1e-12), lbl({ Length: 22.6, 'ATR multiple': 2.5 })); }
+{ // Property: the value at bar i is the same with and without the bars after i, for any setting,
+  // through every helper that takes a length or an offset, and for lengths the script computes itself.
+  const c2 = cut(d, n - 40), one = ['sma', 'ema', 'wma', 'hma', 'rma', 'stdev', 'highest', 'lowest', 'zscore', 'rsi', 'roc', 'change', 'linreg', 'shift'];
+  const scripts = [...one.map((k) => [k, `const len = input('Length', 10); plot(ta.${k}(close, len));`]),
+    ['atr', `const len = input('Length', 10); plot(ta.atr(len));`],
+    ['macd', `const len = input('Length', 10); const m = ta.macd(close, len, len * 2, len); plot(m.macd); plot(m.signal); plot(m.hist);`],
+    ['bollinger', `const len = input('Length', 10); const b = ta.bollinger(close, len, 2); plot(b.upper); plot(b.lower);`],
+    ['computed', `const len = input('Length', 10); plot(ta.roc(close, len - 20)); plot(ta.shift(close, 3 - len)); plot(ta.change(close, -len)); plot(ta.shift(close, -5));`]];
+  const bad = [];
+  for (const [k, code] of scripts) { const def = custom('t-look-' + k, code); for (const v of [-25, -3, -1, -0.4, 0, 0.5, 2.5, 7.49, 30]) { const a = calcIndicator(def.id, d, { Length: v }), b = calcIndicator(def.id, c2, { Length: v }); if (a.__error || b.__error) { bad.push(`${k}(${v}): ${a.__error || b.__error}`); continue; } for (const o of Object.keys(b)) for (let i = 0; i < c2.t.length; i++) { const x = a[o][i], y = b[o][i]; if ((x === x || y === y) && !(Math.abs(x - y) <= 1e-9)) { bad.push(`${k}(${v}).${o}[${i}]`); break; } } } }
+  check('a custom indicator never reads later bars, for negative, zero and fractional settings', bad.length === 0, bad.slice(0, 6).join(' | '));
+  const mom = IND.get('custom:t-look-roc'), neg = calcIndicator(mom.id, d, { Length: -3 }).p0, r1 = roc(d.c, 1), r3 = roc(d.c, 3), frac = calcIndicator(mom.id, d, { Length: 2.5 }).p0;
+  check('a negative or fractional length handed to a helper runs as a whole length of 1 or more', neg.every((v, i) => (v !== v && r1[i] !== r1[i]) || v === r1[i]) && frac.every((v, i) => (v !== v && r3[i] !== r3[i]) || v === r3[i]) && neg[n - 1] === neg[n - 1]);
+  let msg = ''; try { compile({ id: 't-nolen', name: 'x', code: 'plot(ta.sma(close));' }); } catch (err) { msg = err.message; } check('a helper called without a length says so', /ta\.sma needs a number of bars/.test(msg), msg); }
+// ── an input a helper takes as a bar count is one in its descriptor, without the script opting in ──
+{ const P = (id, code) => custom(id, code).params, bare = (q) => q.step === 'any' && q.min === undefined, whole = (q, min) => q.step === 1 && q.min === min;
+  const leg = custom('t-legacy', `const len = input('Length', 20); plot(ta.sma(close, len)); overlay();`), o = (v) => ind(leg.id, { Length: v }), cfg = { entry: newRuleset([cmp(price('close'), 'gt', o(20))]), exit: newRuleset([]) };
+  const k = knobs(cfg, IND, defaultParams).find((x) => x.path.includes('Length')), s13 = sma(d.c, 13), run = (v) => calcIndicator(leg.id, d, { Length: v }).p0;
+  check('a length input declared without options is whole and at least 1: label, text and sweep rows show the length that runs', whole(leg.params[0], 1) && leg.params[0].max === undefined
+    && operandLabel(o(12.5)) === 't-legacy(13)' && operandLabel(o(-3)) === 't-legacy(1)' && operandLabel(o(0)) === 't-legacy(1)' && formatRuleset(newRuleset([cmp(price('close'), 'gt', o(12.5))])) === 'close > custom:t-legacy(13)'
+    && run(12.5).every((v, i) => v === s13[i] || (v !== v && s13[i] !== s13[i])) && run(-3)[n - 1] === sma(d.c, 1)[n - 1]
+    && JSON.stringify(sweepValues(cfg, k, [12.6, 13, 13.4, -3, 0, 1])) === '[13,1]' && k.step === 1, `${JSON.stringify(leg.params)} ${operandLabel(o(12.5))} ${JSON.stringify(sweepValues(cfg, k, [12.6, 13, 13.4, -3, 0, 1]))}`);
+  const sh = custom('t-delay', `const k = input('Delay', 2); plot(ta.shift(close, k));`), both = P('t-delay-len', `const x = input('X', 5); plot(ta.shift(ta.ema(close, x), x));`);
+  check('an input used as a shift offset is whole with a floor of 0, and of 1 when it is also a length', whole(sh.params[0], 0) && indLabel(sh, { Delay: -2 }) === 't-delay(0)' && indLabel(sh, { Delay: 2.4 }) === 't-delay(2)' && calcIndicator(sh.id, d, { Delay: -2 }).p0[n - 1] === d.c[n - 1] && whole(both[0], 1), JSON.stringify([sh.params, both]));
+  const mix = P('t-mix', `const len = input('Length', 3); const mult = input('Multiple', 3); const lvl = input('Level', 3); const a = ta.atr(len), m = ta.sma(close, 3); plot(m.map((v, i) => v + mult * a[i] - lvl));`);
+  check('an input never handed to a helper as a length keeps fractions, even with the same default as one that is, or as a length written in the script', whole(mix[0], 1) && bare(mix[1]) && bare(mix[2]), JSON.stringify(mix));
+  const der = custom('t-derived', `const len = input('Length', 10); plot(ta.sma(close, len * 2));`), s5 = sma(d.c, 5), got = calcIndicator(der.id, d, { Length: 2.6 }).p0;
+  check('an input the script derives a length from stays as declared, and the helper still rounds and floors what it is handed', bare(der.params[0]) && got[n - 1] === s5[n - 1] && calcIndicator(der.id, d, { Length: -4 }).p0[n - 1] === sma(d.c, 1)[n - 1], JSON.stringify(der.params));
+  const dec = P('t-declared', `const len = input('Length', 20, { step: 0.5, min: 0.5, max: 30.5 }); const m = input('Mult', 2, { step: 0.5, min: 0.5, max: 4.5 }); plot(ta.ema(close, len).map((v) => v * m));`);
+  check('a declared fractional step or bound on a length input is made whole; other declared inputs are left alone', whole(dec[0], 1) && dec[0].max === 30 && dec[1].step === 0.5 && dec[1].min === 0.5 && dec[1].max === 4.5 && whole(P('t-declared-hi', `plot(ta.rsi(close, input('Length', 14, { min: 5 })));`)[0], 5), JSON.stringify(dec));
+  const macd = P('t-macd-in', `const m = ta.macd(close, input('Fast', 12), input('Slow', 26), input('Signal', 9)); const b = ta.bollinger(close, input('BB', 20), input('Width', 2)); plot(m.hist); plot(b.upper);`);
+  check('every length argument of a helper is recognised, and a width is not one', macd.slice(0, 4).every((q) => whole(q, 1)) && bare(macd[4]), JSON.stringify(macd));
+  const odd = P('t-odd', `const len = input('Length', 20); const w = new Array(len).fill(1); plot(ta.sma(close, len).map((v) => v * w[0]));`);
+  check('a script that cannot run on a fractional value still compiles, with its inputs as declared', odd.length === 1 && bare(odd[0]), JSON.stringify(odd)); }
+// ── what is shown is what is computed ──
+{ const o = ind('sma', { len: 1500 }), rs = newRuleset([cmp(price('close'), 'gt', o)]), big = dailyBars(1700, 5), v = calcIndicator('sma', big, { len: 1500 }).value;
+  check('a length above its maximum is labelled as the length that is computed', v.findIndex((x) => x === x) === 999 && operandLabel(o) === 'SMA(1000)' && describeRuleset(rs, '1d') === 'Close is above SMA(1000)' && operandLabel(ind('rsi', { len: 2.6 })) === 'RSI(3)' && operandLabel(ind('roc', { len: -5 })) === 'ROC(1)' && operandLabel(ind('bb', { len: 20, mult: 2.5 })).startsWith('BB(20, 2.5)'), `${describeRuleset(rs, '1d')} | ${operandLabel(ind('rsi', { len: 2.6 }))}`);
+  const c2 = { entry: rs, exit: newRuleset([]) }, k = { path: ['entry', 'conds', 0, 'b', 'params', 'len'] }, vals = sweepValues(c2, k, [800, 900, 1000, 1100, 1200, 1300, 1400, 20.4, 20]);
+  // sweep() itself runs the settings as run, whoever calls it, and a knob's step is a number even for a custom input's 'any'
+  { const cs = { ...c, entry: newRuleset([cmp(price('close'), 'gt', ind('sma', { len: 20 }))]) }, ks = knobs(cs, IND, defaultParams).find((x) => x.path.includes('len')), rows = sweep(d, new Map(), cs, ks, [20.4, 20, 1500, 1000, 19.6, 0]).rows.map((r) => r.v);
+    check('sweep() runs each setting once, labelled as run, for any caller', JSON.stringify(rows) === '[20,1000,1]', JSON.stringify(rows));
+    const any = custom('t-any', `const m = input('Multiple', 3); plot(close.map((v) => v * m));`), kk = knobs({ entry: newRuleset([cmp(price('close'), 'gt', ind(any.id))]), exit: newRuleset([]) }, IND, defaultParams);
+    check('a knob step is always a number: a custom input with no step is fractional (0.1)', any.params[0].step === 'any' && kk.every((x) => typeof x.step === 'number' && x.step > 0) && kk[kk.length - 1].step === 0.1 && kk[kk.length - 1].step + 1 === 1.1 && ks.step === 1, JSON.stringify(kk.map((x) => x.step))); }
+  check('sweep rows are the settings as run: values that run as the same setting are one row', JSON.stringify(vals) === '[800,900,1000,20]' && usedParam(o, 'len', 1500) === 1000 && usedParam(o, 'len', 0) === 1 && JSON.stringify(sweepValues(c2, { path: ['stopPct'] }, [0.5, 1, 1.5])) === '[0.5,1,1.5]' && JSON.stringify(sweepValues({ entry: newRuleset([cmp(ind('rsi'), 'lt', num(30))]) }, { path: ['entry', 'conds', 0, 'b', 'value'] }, [25.5, 1500])) === '[25.5,1500]', JSON.stringify(vals)); }
+// ── a timeframe tag is shown only where it is used ──
+{ const w = aggregate(d, '1w'), low = cmp(ind('rsi', { len: 14 }), 'lt', num(40), '1d'), high = cmp(ind('rsi', { len: 14 }), 'lt', num(40), '1mo'), plain = cmp(ind('rsi', { len: 14 }), 'lt', num(40));
+  const a = evalRuleset(newRuleset([low]), w).mask, b = evalRuleset(newRuleset([plain]), w).mask;
+  check('a tag at or below the chart timeframe runs on the chart timeframe and is not shown as its own', requiredTfs(newRuleset([low]), '1w').join() === '1w' && a.every((v, i) => v === b[i]) && a.some(Boolean) && condTf(low, '1w') === '1w'
+    && describeCond(low, '1w') === 'RSI(14) is below 40' && describeCond(cmp(price('close'), 'gt', num(1), '1w'), '1w') === 'Close is above 1' && describeCond({ kind: 'candle', tf: '1d', pattern: 'any_bull', within: 1 }, '1w') === 'Any bullish candlestick within 1 bar' && describeRuleset(newRuleset([low, plain]), '1mo') === 'RSI(14) is below 40  AND  RSI(14) is below 40', describeCond(low, '1w'));
+  check('a tag above the chart timeframe, or with no chart timeframe given, is still shown', condTf(high, '1w') === '1mo' && describeCond(high, '1w') === 'RSI(14) is below 40 · ' + describeCond(high).split(' · ')[1] && describeCond(high).includes(' · ') && describeCond(low).includes(' · ') && describeCond(low, '1h').includes(' · ') && !describeCond(plain, '1w').includes(' · '), describeCond(high, '1w')); }
 // ── helpers ──
 check('csv quoting', toCsv([['a', 'b,c', 'say "hi"'], [1, null, 2.5]]) === 'a,"b,c","say ""hi"""\n1,,2.5\n');
 { const ok = JSON.stringify({ app: 'meridian', data: { 'meridian.theme': '"dark"', 'other.key': '1', 'meridian.x': '[1,2]' } }); check('workspace file: keeps only its own keys', parseWorkspace(ok).length === 2); let m = ''; try { parseWorkspace('{"app":"x","data":{}}'); } catch (err) { m = err.message; } check('workspace file: rejects strangers', /not a Meridian/.test(m)); m = ''; try { parseWorkspace(JSON.stringify({ app: 'meridian', data: { 'meridian.a': '{bad' } })); } catch (err) { m = err.message; } check('workspace file: rejects damaged items', /damaged/.test(m)); }
@@ -144,4 +209,25 @@ check('csv quoting', toCsv([['a', 'b,c', 'say "hi"'], [1, null, 2.5]]) === 'a,"b
   const losing = costSensitivity(d, new Map(), { ...cCost, side: 'short', entry: newRuleset([cmp(price('close'), 'gt', num(0))]), exit: newRuleset([]), maxBars: 0 });
   check('costSensitivity: unprofitable strategy at 0 bps has 0 breakeven friction', losing.rows[0].netPct < 0 && losing.breakevenBps === 0);
 }
+// ── the editable formula box keeps a stored tag that this chart does not use, and says so ──
+{ check('the note names the tags a chart does not use', /^W is not above the chart timeframe \(M\): that condition uses/.test(unusedTagNote(parseRuleset('rsi(14) < 40 @1w and close > sma(50)'), '1mo')) && unusedTagNote(parseRuleset('rsi(14) < 40 @1w and close > sma(50)'), '1d') === '' && /^D, 1h is .*\(W\): those conditions use/.test(unusedTagNote(parseRuleset('rsi(14) < 40 @1d and close > sma(50) @1h and close > 1 @1mo and close > 2 @1w'), '1w')) && unusedTagNote(parseRuleset('close > 1'), '1w') === '', unusedTagNote(parseRuleset('rsi(14) < 40 @1w and close > sma(50)'), '1mo'));
+  class El { constructor(tag) { this.nodeType = 1; this.tag = tag; this.kids = []; this.style = {}; this.className = ''; this.on = {}; this.attrs = {}; this._t = ''; }
+    append(...k) { this.kids.push(...k); } addEventListener(e, f) { (this.on[e] ||= []).push(f); } setAttribute(k, v) { this.attrs[k] = v; }
+    get firstChild() { return this.kids[0] || null; } removeChild(x) { this.kids = this.kids.filter((k) => k !== x); }
+    set textContent(v) { this._t = String(v); this.kids = []; } get textContent() { return this._t + this.kids.map((k) => (k.nodeType === 3 ? k.text : k.textContent)).join(''); }
+    all(out = []) { for (const k of this.kids) if (k.nodeType === 1) { out.push(k); k.all(out); } return out; }
+    one(cls) { return this.all().find((e) => e.className.split(' ').includes(cls)); } fire(e, ev = {}) { for (const f of this.on[e] || []) f({ target: this, preventDefault() {}, ...ev }); } }
+  const had = ['document', 'localStorage'].map((k) => [k, globalThis[k]]);
+  globalThis.document = { createElement: (t) => new El(t), createTextNode: (s) => ({ nodeType: 3, text: s }), activeElement: null }; globalThis.localStorage = { getItem: () => null, setItem() {} };
+  try {
+    const rs = parseRuleset('rsi(14) < 40 @1w and close > sma(50)'); let tf = '1mo', calls = 0; const root = ruleBuilder(rs, { baseTf: () => tf, onChange: () => calls++ }), box = () => root.one('rb-formula'), note = () => root.one('rb-err').textContent;
+    const shown = box().value, drawn = note();
+    box().value = shown.replace('sma(50)', 'sma(60)'); box().fire('keydown', { key: 'Enter' });
+    check('editing the formula box keeps a tag the chart does not use, and the note is there on draw and after the edit', shown === 'rsi(14) < 40 @1w and close > sma(50)' && /^W is not above the chart timeframe \(M\)/.test(drawn) && rs.conds[0].tf === '1w' && rs.conds[1].b.params.len === 60 && box().value === 'rsi(14) < 40 @1w and close > sma(60)' && /^W is not above/.test(note()) && calls === 1, `box "${shown}" note "${drawn}" tf ${rs.conds[0].tf} after "${note()}"`);
+    const tfSel = root.one('tfsel'); root.all().find((e) => e.tag === 'select' && e !== tfSel && !e.attrs.title).fire('change', { target: { value: 'all' } });
+    const kept = note(), full = box().value; tf = '1d'; root.redraw();
+    check('the note survives a change made in the builder, and goes when the chart timeframe makes the tag count', /^W is not above/.test(kept) && full.includes('@1w') && note() === '' && box().value.includes('@1w') && describeRuleset(rs, '1mo') === 'RSI(14) is below 40  AND  Close is above SMA(60)', `"${kept}" "${note()}"`);
+    box().value = 'close >'; box().fire('change');
+    check('a rule that does not parse still shows its error in the note', note() !== '' && !/not above/.test(note()) && rs.conds.length === 2, note());
+  } finally { for (const [k, v] of had) { if (v === undefined) delete globalThis[k]; else globalThis[k] = v; } } }
 done('engine');

@@ -36,6 +36,14 @@ check('negative numbers', parseRuleset('cci(20) < -100').conds[0].b.value === -1
 check('empty text is an empty rule set', parseRuleset('   ').conds.length === 0);
 check('the label “ATR%” is ATR %, not ATR', parseRuleset('ATR%(14) > 3').conds[0].a.id === 'atrp' && parseRuleset('atr(14) > 3').conds[0].a.id === 'atr');
 check('tiny and huge numbers survive a round trip', parseRuleset(formatRuleset(newRuleset([cmp(price('close'), 'gt', num(1e-7))]))).conds[0].b.value === 1e-7 && formatRuleset(newRuleset([cmp(price('volume'), 'gt', num(25000000))])) === 'volume > 25000000');
+// the text is the rule as computed: settings are stored whole and within their range
+{ const o = parseRuleset('close > sma(1500) and rsi(2.6) < 10 and roc(-5) > 0 and close > bb(20, 2.5).upper'), p = o.conds.map((c) => (c.a.type === 'ind' ? c.a : c.b).params);
+  check('typed settings are stored as they will be computed', p[0].len === 1000 && p[1].len === 3 && p[2].len === 1 && p[3].mult === 2.5 && formatRuleset(o) === 'close > sma(1000) and rsi(3) < 10 and roc(1) > 0 and close > bb(20, 2.5)', formatRuleset(o));
+  const stored = newRuleset([cmp(price('close'), 'gt', ind('sma', { len: 1500 })), cmp(ind('rsi', { len: 2.6 }), 'lt', num(10))]);
+  check('a stored out-of-range setting is written as the value that is computed', formatRuleset(stored) === 'close > sma(1000) and rsi(3) < 10', formatRuleset(stored)); }
+// a timeframe tag is written only where it is used
+{ const rs = parseRuleset('rsi(14) < 40 @1d and close > sma(30) @1mo and candle(hammer, 3) @1w');
+  check('with the chart timeframe given, a tag at or below it is not written', formatRuleset(rs, '1w') === 'rsi(14) < 40 and close > sma(30) @1mo and candle(hammer, 3)' && formatRuleset(rs, '1h') === 'rsi(14) < 40 @1d and close > sma(30) @1mo and candle(hammer, 3) @1w' && formatRuleset(rs) === formatRuleset(rs, '1h'), formatRuleset(rs, '1w')); }
 // errors say what is wrong
 const err = (text, re) => { let m = ''; try { parseRuleset(text); } catch (e) { m = e.message; } check(`error for “${text}”`, re.test(m), m || '(no error)'); };
 err('close > smaa(20)', /Unknown indicator/);

@@ -2,7 +2,7 @@
 //   cond    = { kind:'cmp', tf, a, op, b } | { kind:'candle', tf, pattern, within } | { kind:'auto', tf, signal }
 //   operand = { type:'price', field } | { type:'num', value } | { type:'ind', id, params, out }  (+ offset, mult)
 //   ruleset = { mode:'all'|'any', conds:[...] }
-import { IND, calcIndicator, defaultParams, indLabel } from './ta.js';
+import { IND, calcIndicator, defaultParams, indLabel, cleanParams } from './ta.js';
 import { TF, tfLabel, alignToBase, tfsAtOrAbove } from './data.js';
 import { candlePatterns, CANDLES, CANDLE_BY_ID, autoSignals, AUTO_SIGNALS } from './auto.js';
 import { h, clear, store, modal } from './util.js';
@@ -63,7 +63,8 @@ export function evalCond(c, bars) {
   return out;
 }
 
-const condTf = (c, baseTf) => (c.tf && TF[c.tf] && TF[c.tf].rank > TF[baseTf].rank ? c.tf : baseTf);
+// The timeframe a condition really runs on: its own only when that is above the chart's.
+export const condTf = (c, baseTf) => (c.tf && TF[c.tf] && TF[c.tf].rank > TF[baseTf].rank ? c.tf : baseTf);
 export function requiredTfs(rs, baseTf) { const s = new Set([baseTf]); for (const c of rs.conds) s.add(condTf(c, baseTf)); return [...s]; }
 
 /** Does a rule set read volume, directly or through any indicator? Found by watching it run. */
@@ -106,12 +107,28 @@ export function operandLabel(o) {
   return s;
 }
 export function describeCond(c, baseTf) {
-  const tf = c.tf && (!baseTf || c.tf !== baseTf) ? ` · ${tfLabel(c.tf)}` : '';
+  // the tag is shown only when it is used: one at or below the chart's timeframe runs on the chart's
+  const eff = baseTf && TF[baseTf] ? condTf(c, baseTf) : c.tf, tf = eff && eff !== baseTf ? ` · ${tfLabel(eff)}` : '';
   if (c.kind === 'candle') { const nm = c.pattern === 'any_bull' ? 'Any bullish candlestick' : c.pattern === 'any_bear' ? 'Any bearish candlestick' : (CANDLE_BY_ID[c.pattern] || {}).name; return `${nm} within ${c.within || 1} bar${c.within > 1 ? 's' : ''}${tf}`; }
   if (c.kind === 'auto') return ((AUTO_SIGNALS.find((s) => s.id === c.signal) || {}).name || c.signal) + tf;
   return `${operandLabel(c.a)} ${OP_LABEL[c.op]} ${operandLabel(c.b)}${tf}`;
 }
 export const describeRuleset = (rs, baseTf) => rs.conds.map((c) => describeCond(c, baseTf)).join(rs.mode === 'any' ? '  OR  ' : '  AND  ') || '(no conditions)';
+
+// One indicator setting as the maths will use it (whole, within its range), and a sweep's values the
+// same way: values that would run as the same setting are one row, labelled with what was run.
+export function usedParam(o, k, v) { const def = IND.get(o.id); return def ? cleanParams(def, { ...o.params, [k]: v })[k] : v; }
+export function sweepValues(c, knob, values) {
+  const p = knob.path, o = p[p.length - 2] === 'params' ? p.slice(0, -2).reduce((x, k) => (x == null ? x : x[k]), c) : null;
+  return [...new Set(values.map((v) => (o && o.type === 'ind' ? usedParam(o, p[p.length - 1], v) : v)))];
+}
+
+// Says so when a stored tag will not be used on this chart, instead of showing it as if it were (or
+// hiding it): '' when every tag is above the chart timeframe.
+export function unusedTagNote(rs, baseTf) {
+  const low = TF[baseTf] ? [...new Set(rs.conds.filter((c) => c.tf && condTf(c, baseTf) !== c.tf).map((c) => tfLabel(c.tf)))] : [];
+  return low.length ? `${low.join(', ')} is not above the chart timeframe (${tfLabel(baseTf)}): ${low.length > 1 ? 'those conditions use' : 'that condition uses'} the chart timeframe.` : '';
+}
 
 // Latest value of a condition's left side, for result columns.
 export function leftValue(c, bars) {
@@ -166,7 +183,7 @@ function operandEditor(o, isB, changed, adv) {
           if (p.type === 'source' || p.type === 'select') {
             const opts = p.type === 'source' ? ['close', 'open', 'high', 'low', 'hl2', 'hlc3', 'ohlc4', 'volume'] : p.options;
             wrap.append(h('select', { title: p.label, onchange: (e) => { o.params[p.k] = e.target.value; changed(); } }, opts.map((v) => h('option', { value: v, selected: o.params[p.k] === v }, v))));
-          } else wrap.append(h('input', { type: 'number', step: p.step || 1, min: p.min, title: p.label, value: o.params[p.k], onchange: (e) => { o.params[p.k] = Number(e.target.value); changed(); } }));
+          } else wrap.append(h('input', { type: 'number', step: p.step || 1, min: p.min, max: p.max, title: p.label, value: cleanParams(def, o.params)[p.k], onchange: (e) => { o.params[p.k] = e.target.value = usedParam(o, p.k, Number(e.target.value)); changed(); } }));  // the box keeps what will be computed
         }
         const outs = def.outputs;
         if (outs.length > 1) wrap.append(h('select', { title: 'Output', onchange: (e) => { o.out = e.target.value; changed(); } }, outs.map((q) => h('option', { value: q.k, selected: o.out === q.k }, q.label))));
@@ -184,7 +201,9 @@ function operandEditor(o, isB, changed, adv) {
 export function ruleBuilder(rs, { title = 'Conditions', baseTf = () => '1d', onChange = () => {}, allowAuto = true } = {}) {
   const root = h('div', { class: 'rb' }), advanced = new Set();
   let tx = null, err = null;
-  const changed = () => { if (tx && document.activeElement !== tx) tx.value = formatRuleset(rs); if (err) err.textContent = ''; onChange(rs); };
+  // The box is the rule as stored, every tag included: its text is parsed back into rs on Enter, so a tag
+  // left out here would be deleted by any edit. An unused tag is explained by the note under the box.
+  const changed = () => { if (tx && document.activeElement !== tx) tx.value = formatRuleset(rs); if (err) err.textContent = unusedTagNote(rs, baseTf()); onChange(rs); };
   const applyText = () => {
     try { const r = parseRuleset(tx.value); rs.mode = r.mode; rs.conds = r.conds.filter((c) => allowAuto || c.kind !== 'auto'); draw(); onChange(rs); }
     catch (e) { err.textContent = e.message; }
@@ -201,7 +220,7 @@ export function ruleBuilder(rs, { title = 'Conditions', baseTf = () => '1d', onC
     tx = h('input', { type: 'text', class: 'rb-formula', value: formatRuleset(rs), spellcheck: 'false', autocomplete: 'off', placeholder: 'Type a rule and press Enter:  close > sma(200) and rsi(14) < 30 @1w',
       title: 'The same rule as text. Edit it and press Enter. Examples: sma(50) crosses above sma(200) · volume > 1.5 * volume(20).avg · candle(hammer, 3) · close > sma(30) @1w',
       onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); applyText(); } }, onchange: applyText });
-    err = h('div', { class: 'rb-err' });
+    err = h('div', { class: 'rb-err' }); err.textContent = unusedTagNote(rs, baseTf());
     root.append(tx, err);
     if (!rs.conds.length) root.append(h('div', { class: 'rb-empty' }, 'No conditions yet. Type one above or add one below.'));
     const tfs = tfsAtOrAbove(baseTf());

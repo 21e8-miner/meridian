@@ -71,6 +71,46 @@ export function breadth(rows, period, get = (r) => r.s.chg[period]) {
   const ch = rows.map(get).filter((x) => x === x), share = (k) => { const v = rows.map((r) => r.s[k]).filter((x) => x !== null); return v.length ? (v.filter(Boolean).length / v.length) * 100 : NaN; };
   return { n: ch.length, up: ch.filter((x) => x > 0).length, down: ch.filter((x) => x < 0).length, median: median(ch), above50: share('above50'), above200: share('above200'), highs: rows.filter((r) => r.s.atHigh).length, lows: rows.filter((r) => r.s.atLow).length };
 }
+// Which calendar a row trades on, for comparing newest bars: rows on different calendars are never
+// compared (Tokyo has Friday's bar while New York is shut for a holiday; a coin future has a bar on
+// Sunday). From the type and the exchange's name as the feed gives it (catalog `exch`, series
+// meta.exchange), so the shared page and a server agree. An exchange not listed is its own calendar.
+const US_EXCH = ['NYSE', 'NasdaqGS', 'NasdaqGM', 'NasdaqCM', 'NYSE American', 'NYSEArca', 'Cboe US', 'TXSE', 'BATS', 'Nasdaq', 'OTC Markets', 'Nasdaq GIDS', 'Cboe Indices', 'Chicago Options', 'DJI', 'SNP'];
+const CME_EXCH = ['CME', 'CBOT', 'NY Mercantile', 'COMEX'];
+const DAILY_FUTURE = /^(M?BTC|M?ETH|MET|SOL|XRP)=F$/; // coin futures: the feed gives them a bar every calendar day
+export function calendarOf(r) {
+  const type = r.type || '', exch = r.exch || '';
+  if (type === 'CRYPTOCURRENCY') return 'coin';
+  if (type === 'CURRENCY') return 'fx';
+  if (type === 'FUTURE') return DAILY_FUTURE.test(r.sym || '') ? 'future|every day' : 'future|' + (CME_EXCH.includes(exch) ? 'CME' : exch);
+  return (type === 'INDEX' ? 'index|' : type === 'EQUITY' || type === 'ETF' ? 'stock|' : type + '|') + (US_EXCH.includes(exch) ? 'US' : exch || r.mkt || '');
+}
+// Rows read within this many seconds of each other count as read together (one build reads its
+// core list over a few minutes, in no fixed order).
+const READ_TOGETHER = 300;
+const STOPPED_DAYS = 7; // a market back from its longest closure (Golden Week: six days from bar to bar) is re-read in turns; the rows not yet reached have not stopped (screen.js: STALE_DAYS)
+/**
+ * Marks each row `old`: its newest bar is older than the newest bar on its calendar, AND it was
+ * read before any row that has that bar (the wider lists are refreshed in turns, so some copies
+ * predate the session). Its "1 day" change is then the session before's and must not be mixed in.
+ * A row read no earlier than a holder of the newer bar simply has no such session (a holiday of
+ * its own, a market that opens later): that is its newest day, not a stale copy. Unless it is
+ * more than a week behind (longer than any market here shuts): that series has stopped (a delisting, a halt), however lately
+ * it was read, and is marked `stopped` as well. Rows are
+ * { sym, type, exch, mkt, f: when read (s), s: { t: newest bar } }. Returns how many are old.
+ */
+export function markOld(rows) {
+  const newest = new Map(), read = new Map();
+  for (const r of rows) { r.cal = calendarOf(r); if (!(r.s.t <= newest.get(r.cal))) newest.set(r.cal, r.s.t); }
+  for (const r of rows) if (r.s.t === newest.get(r.cal) && r.f > 0 && !(r.f >= read.get(r.cal))) read.set(r.cal, r.f); // the earliest read that saw the newest bar
+  let n = 0;
+  for (const r of rows) {
+    r.stopped = r.s.t < newest.get(r.cal) - STOPPED_DAYS * 86400;
+    r.old = r.stopped || (r.s.t < newest.get(r.cal) && !(r.f >= read.get(r.cal) - READ_TOGETHER));
+    if (r.old) n++;
+  }
+  return n;
+}
 /**
  * Squarified treemap (Bruls, Huizing, van Wijk): lays items out in a rectangle with areas in
  * proportion to their `v`, keeping tiles as close to square as it can. Returns [{ item, x, y, w, h }].
@@ -130,7 +170,7 @@ async function load() {
     for (const sym of syms) {
       const row = pk.s[sym], e = ix.by.get(sym); if (!row || !e) continue;
       const p = decodePack(row);
-      out.push({ sym, name: e.name, type: e.type, sector: e.sector != null ? ix.sectors[e.sector] : null, mkt: e.mkt || null, cur: e.cur || null, f: p.f, s: stats(p) });
+      out.push({ sym, name: e.name, type: e.type, exch: e.exch || '', sector: e.sector != null ? ix.sectors[e.sector] : null, mkt: e.mkt || null, cur: e.cur || null, f: p.f, s: stats(p) });
     }
   } else {
     const st = root.querySelector('.mk-note');
@@ -138,17 +178,12 @@ async function load() {
     stamp = Date.now() / 1000;
     for (const sym of syms) {
       const b = bars.get(sym); if (!b || b.t.length < 2) continue;
-      out.push({ sym, name: b.meta.name || sym, type: b.meta.type, sector: stocks[sym] != null ? sectors[stocks[sym]] : null, f: stamp, s: stats(packFromBars(b)) });
+      out.push({ sym, name: b.meta.name || sym, type: b.meta.type, exch: b.meta.exchange || '', sector: stocks[sym] != null ? sectors[stocks[sym]] : null, f: stamp, s: stats(packFromBars(b)) });
     }
   }
   if (my !== loadSeq) return; // a newer request owns the view; this one must leave no trace
   built = stamp; builtKey = nextKey;
-  // A symbol whose newest bar is older than its kind's newest (in the same market: Tokyo's day
-  // starts before New York's) has not been read since the session changed (the wider list is
-  // refreshed in turns). Its "1 day" change is yesterday's: say so instead of mixing sessions.
-  const newest = {}, kindOf = (r) => r.type + '|' + (r.mkt || '');
-  for (const r of out) newest[kindOf(r)] = Math.max(newest[kindOf(r)] || 0, r.s.t);
-  for (const r of out) r.old = r.s.t < newest[kindOf(r)];
+  markOld(out);
   mixed = new Set(out.map((r) => r.mkt || '')).size > 1;
   rows = out; loadedFor = cfg.list;
   const fs = rows.map((r) => r.f).filter(Boolean);
@@ -169,7 +204,7 @@ function theme() {
 function draw() {
   if (!root) return;
   const per = cfg.period, perName = PERIODS.find((p) => p[0] === per)[1], th = theme();
-  const val = (r) => (per === '1D' && r.old ? NaN : r.s.chg[per]); // see `old` in load()
+  const val = (r) => (per === '1D' && r.old ? NaN : r.s.chg[per]); // see markOld()
   const head = root.querySelector('.mk-head'), body = root.querySelector('.mk-body');
   clear(head); clear(body);
   head.append(h('h2', null, 'Markets'),
@@ -233,7 +268,7 @@ function draw() {
     clear(tip);
     tip.append(h('div', null, h('b', null, r.sym), ' ', h('span', { class: 'muted' }, r.name)),
       val(r) === val(r) ? h('div', null, fmtPrice(r.s.last) + (r.cur ? ' ' + (r.cur === 'GBp' ? 'pence' : r.cur) : ''), ' ', h('b', { class: val(r) >= 0 ? 'up' : 'dn' }, fmtPct(val(r))), h('span', { class: 'muted' }, ` over ${perName}`))
-        : h('div', null, fmtPrice(r.s.last), ' ', h('span', { class: 'muted' }, r.old ? `newest bar is ${fmtDate(r.s.t)}: not read yet this session` : `no figure for ${perName}`)),
+        : h('div', null, fmtPrice(r.s.last), ' ', h('span', { class: 'muted' }, r.old ? `newest bar is ${fmtDate(r.s.t)}: ${r.stopped ? 'this series has stopped' : 'not read yet this session'}` : `no figure for ${perName}`)),
       h('div', { class: 'muted' }, PERIODS.filter(([id]) => id !== per).map(([id]) => `${id} ${fmtPct(r.s.chg[id], 1)}`).join(' · ')),
       h('div', { class: 'muted' }, `${r.s.dv ? `${money(r.s.dv)} a day` : 'no dollar-volume figure'} · ${r.s.atHigh ? '52-week closing high' : r.s.atLow ? '52-week closing low' : r.s.fromHigh === r.s.fromHigh ? `${fmtPct(r.s.fromHigh, 1)} from 52-week high` : 'under a year of history'} · read ${clock(r.f)}`));
     tip.hidden = false;

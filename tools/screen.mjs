@@ -26,7 +26,8 @@ import { gunzipSync } from 'node:zlib';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decodeSeries } from '../web/js/static.js';
-import { screenSymbol, SCREEN_KEYS, PRESETS, isoDay, atomFeed } from '../web/js/screen.js';
+import { screenSymbol, SCREEN_KEYS, PRESETS, isoDay, atomFeed, staleSyms } from '../web/js/screen.js';
+import { calendarOf } from '../web/js/markets.js';
 
 const KEEP_ENTRIES = 30; // sessions the feed keeps
 
@@ -86,6 +87,15 @@ export function screenSite(out, now) {
   if (day != null) for (const name of Object.keys(PRESETS)) final.presets[name] = finals.filter((f) => f.day === day && f.hits.includes(name)).map((f) => f.e.symbol).sort((a, b) => dvOf(b) - dvOf(a));
   const screen = { v: 1, generated: stamp.generated || Math.floor(now), cols: SCREEN_KEYS, rows, presets, final };
   return { screen, failed, n: Object.keys(rows).length };
+}
+
+// For the log: how many symbols each preset matches on their newest bar, not counting a series
+// that has stopped (the Scanner leaves those out the same way: staleSyms). `symbols`: the catalog's.
+export function matchingNow(screen, symbols) {
+  const iDay = screen.cols.indexOf('day'), by = new Map((symbols || []).map((e) => [e.symbol, e]));
+  const kindOf = (s) => { const e = by.get(s); return e ? calendarOf({ sym: s, type: e.type, exch: e.exch, mkt: e.mkt }) : '?' + s; };
+  const stale = staleSyms(new Map(Object.entries(screen.rows).map(([s, r]) => [s, r[iDay]])), kindOf, { built: Math.floor(screen.generated / 86400) });
+  return Object.fromEntries(Object.entries(screen.presets).map(([k, v]) => [k, Object.entries(v).filter(([s, a]) => a === 0 && !stale.has(s)).length]));
 }
 
 // The feed's entries after this build: the previous ones, plus the newest session once every
@@ -155,7 +165,7 @@ async function main() {
     const r = screenSite(o.out, o.now);
     screen = r.screen;
     writeFileSync(join(o.out, 'data', 'screen.json'), JSON.stringify(screen));
-    const hits = Object.entries(screen.presets).map(([k, v]) => `${Object.values(v).filter((a) => a === 0).length} ${k.split(/[ —,(]/)[0].toLowerCase()}`);
+    const hits = Object.entries(matchingNow(screen, (tryJson(join(o.out, 'data', 'catalog.json')) || {}).symbols)).map(([k, n]) => `${n} ${k.split(/[ —,(]/)[0].toLowerCase()}`);
     console.log(`screen: ${r.n} symbols in ${((performance.now() - t0) / 1000).toFixed(0)} s${r.failed ? `, ${r.failed} unreadable` : ''}; matching now: ${hits.join(', ')}; last finished session ${screen.final.date}`);
   } catch (e) { console.log(`::warning::screening failed: ${e.stack || e}`); }
   if (o.part === 'broad') return;

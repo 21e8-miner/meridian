@@ -5,8 +5,9 @@
 import { h, clear, appendAll, store, toast, fmtPrice, fmtPct, fmtVol, fmtNum, downloadText, toCsv } from './util.js';
 import { TFS, TF, tfLabel, getBatch, universes, backend, screenFiles } from './data.js';
 import { sma } from './ta.js';
-import { ruleBuilder, requiredTfs, describeRuleset, operandLabel, leftValue } from './conditions.js';
-import { PRESETS, presetOf, scanLimit, matchAgo, SCREEN_COLS, FILTER_OPS, validFilters, passes, screenRow, mergeScreens, rowObject, describeFilters, AGO_DEPTH } from './screen.js';
+import { ruleBuilder, requiredTfs, describeRuleset, operandLabel, leftValue, condTf } from './conditions.js';
+import { PRESETS, presetOf, scanLimit, matchAgo, SCREEN_COLS, FILTER_OPS, validFilters, passes, screenRow, mergeScreens, rowObject, describeFilters, AGO_DEPTH, staleSyms, csvNum } from './screen.js';
+import { calendarOf } from './markets.js';
 import { api } from './api.js';
 
 const SAVE_CAP = 500; // symbols 'Save as watchlist' keeps: the sidebar loads a quote for each one
@@ -112,6 +113,16 @@ async function run() {
   const errors = {}, files = await screenFiles(), screen = files && files.length ? mergeScreens(files) : null;
   if (!live()) return;
   const preset = presetOf(rs), instant = !!screen && tf === '1d' && !!preset && within <= AGO_DEPTH && screen.has(preset);
+  // A series that stopped weeks ago (delisted, taken over, halted) is still published: its last
+  // bar is not today's, so it is left out of the filters and the matches, and the result says so.
+  // Judged against the newest bar of the same calendar (staleSyms), over every screened symbol.
+  const ix = (await backend()).info();
+  if (!live()) return;
+  const dayOf = screen ? screen.days() : new Map(), kinds = new Map(), built = screen ? Math.floor(screen.generated / 86400) : null, left = new Set();
+  const kindOf = (s) => { let k = kinds.get(s); if (k === undefined) { const e = ix && ix.by.get(s); kinds.set(s, (k = e ? calendarOf({ sym: s, type: e.type, exch: e.exch, mkt: e.mkt }) : '?' + s)); } return k; };
+  let stale = staleSyms(dayOf, kindOf, { built });
+  const current = (list) => list.filter((s) => { if (!stale.has(s)) return true; left.add(s); return false; });
+  const ctx = { dayOf, kinds, kindOf, built, left, stale: () => stale };
   // screening rows: from the builds' files where they cover a symbol, else from its daily bars
   const rowOf = new Map();
   const rowsFor = async (syms) => {
@@ -119,21 +130,22 @@ async function run() {
     for (const s of syms) { const r = screen && screen.row(s); if (r) rowOf.set(s, r); else if (!rowOf.has(s)) missing.push(s); }
     if (!missing.length) return;
     const r = await getBatch(missing, '1d', { limit: 800, onProgress: progress('daily data') });
-    for (const [s, b] of r.bars) { const row = rowObject(screenRow(b)); if (row) rowOf.set(s, row); }
+    for (const [s, b] of r.bars) { const row = rowObject(screenRow(b)); if (!row) continue; rowOf.set(s, row); dayOf.set(s, row.day); if (b.meta && b.meta.type) kinds.set(s, calendarOf({ sym: s, type: b.meta.type, exch: b.meta.exchange })); }
     Object.assign(errors, r.errors);
+    stale = staleSyms(dayOf, kindOf, { built });
   };
   let syms = all;
-  if (filters.length) { await rowsFor(syms); if (!live()) return; syms = syms.filter((s) => passes(rowOf.get(s), filters)); }
+  if (filters.length) { await rowsFor(syms); if (!live()) return; syms = current(syms).filter((s) => passes(rowOf.get(s), filters)); }
   let scanned = [], quick = [];
-  if (!rs.conds.length) { await rowsFor(syms); if (!live()) return; quick = syms.filter((s) => rowOf.has(s)).map((s) => ({ s, ago: null })); }
+  if (!rs.conds.length) { await rowsFor(syms); if (!live()) return; quick = current(syms).filter((s) => rowOf.has(s)).map((s) => ({ s, ago: null })); }
   else if (instant) {
     // the preset was run on every symbol a screening file covers; the rest are scanned here
-    const covered = syms.filter((s) => screen.row(s));
+    const covered = current(syms.filter((s) => screen.row(s)));
     for (const s of covered) { const a = screen.ago(preset, s); if (a !== undefined && a < within) quick.push({ s, ago: a }); }
     for (const q of quick) rowOf.set(q.s, screen.row(q.s));
     const rest = syms.filter((s) => !screen.row(s));
-    if (rest.length) scanned = await scanSymbols(rest, rs, tf, within, errors, progress);
-  } else scanned = await scanSymbols(syms, rs, tf, within, errors, progress);
+    if (rest.length) scanned = await scanSymbols(rest, rs, tf, within, errors, progress, ctx);
+  } else scanned = await scanSymbols(syms, rs, tf, within, errors, progress, ctx);
   if (!live()) return;
   // results: screening columns when there are no per-condition values to show
   const fcols = [...new Set(filters.map((f) => f.k))];
@@ -150,18 +162,19 @@ async function run() {
     rows = scanned.map((x) => ({ ...x.row, ...Object.fromEntries(shownF.map((k) => ['f_' + k, (rowOf.get(x.sym) || {})[k]])) }));
     const cmps = rs.conds.map((c, k) => ({ c, k })).filter((x) => x.c.kind === 'cmp' && x.c.a.type !== 'num'), bar = `of the latest ${tfLabel(tf)} bar`;
     cols = [col('sym', 'Symbol', (r) => r.sym), col('last', 'Last', (r) => fmtPrice(r.last), `Close ${bar}`), col('chg', 'Chg %', (r) => fmtPct(r.chg), `Change ${bar}`), col('vol', 'Volume', (r) => fmtVol(r.vol), `Volume ${bar}`), col('rvol', 'Rel vol', (r) => fmtNum(r.rvol, 2), `Volume ${bar} against the 20 before it`),
-      ...cmps.map(({ c, k }) => col('c' + k, operandLabel(c.a) + (c.tf && c.tf !== tf ? ` ${tfLabel(c.tf)}` : ''), (r) => (c.a.type === 'price' && c.a.field === 'volume' ? fmtVol(r['c' + k]) : fmtNum(r['c' + k], 2)))),
+      ...cmps.map(({ c, k }) => col('c' + k, operandLabel(c.a) + (condTf(c, tf) !== tf ? ` ${tfLabel(condTf(c, tf))}` : ''), (r) => (c.a.type === 'price' && c.a.field === 'volume' ? fmtVol(r['c' + k]) : fmtNum(r['c' + k], 2)))),
       ...shownF.map((k) => col('f_' + k, COL[k].label + (daily ? '' : ' (D)'), (r) => FMT[COL[k].fmt](r['f_' + k]), (COL[k].long || COL[k].label) + (daily ? '' : ' (daily, as the filter read it)'))),
       ...(within > 1 ? [col('ago', 'Bars ago', (r) => String(r.ago))] : [])];
   }
   const nErr = Object.keys(errors).length, how = screen && (instant || !rs.conds.length) && !scanned.length ? ` · instant, from the build of ${buildTime(screen.oldest)}` : '';
-  statusEl.textContent = `${rows.length} match${rows.length === 1 ? '' : 'es'} in ${all.length - nErr} symbols` + (nErr ? ` · ${nErr} had no data` : '') + how;
+  statusEl.textContent = `${rows.length} match${rows.length === 1 ? '' : 'es'} in ${all.length - nErr} symbols` + (nErr ? ` · ${nErr} had no data` : '') + (left.size ? ` · ${left.size} left out (series stopped)` : '') + how;
   barEl.style.width = '100%';
-  draw(rs, tf, errors, filters, universe);
+  draw(rs, tf, errors, filters, universe, [...left]);
 }
 
 // The rules on each symbol, from downloaded history: [{ sym, row, daily }] for the matches.
-async function scanSymbols(syms, rs, tf, within, errors, progress) {
+// `ctx` (see run): symbols whose series has stopped are not scanned and are added to ctx.left.
+async function scanSymbols(syms, rs, tf, within, errors, progress, ctx) {
   const tfs = requiredTfs(rs, tf), data = new Map();
   let step = 0;
   for (const t of tfs) {
@@ -169,24 +182,31 @@ async function scanSymbols(syms, rs, tf, within, errors, progress) {
     data.set(t, r.bars); Object.assign(errors, r.errors); step++;
   }
   const cmps = rs.conds.map((c, k) => ({ c, k })).filter((x) => x.c.kind === 'cmp' && x.c.a.type !== 'num'), out = [];
+  // By the newest bar of what was just read, against its kind's. A weekly or monthly bar is dated
+  // at its start (a series a month gone would still be in the newest monthly bar but one), so
+  // those are judged by the daily bars they were made from: the same download, read again as it is.
+  const made = TF[tf].base === '1d' && tf !== '1d', newest = made ? (await getBatch(syms, '1d', { limit: scanLimit(tfs, tf) })).bars : data.get(tf), days = new Map(ctx.dayOf);
+  for (const s of syms) { const b = newest.get(s); if (!b || !b.t.length) continue; days.set(s, Math.floor(b.t[b.t.length - 1] / 86400)); if (b.meta && b.meta.type) ctx.kinds.set(s, calendarOf({ sym: s, type: b.meta.type, exch: b.meta.exchange })); }
+  const stopped = staleSyms(days, ctx.kindOf, { built: ctx.built }), known = ctx.stale();
   for (const s of syms) {
+    if (stopped.has(s) || known.has(s)) { ctx.left.add(s); continue; }
     const base = data.get(tf).get(s), byTf = new Map(tfs.map((t) => [t, data.get(t).get(s)]));
     const ago = matchAgo(rs, base, byTf, within);
     if (ago < 0) continue;
     const n = base.t.length, av = sma(base.v, 20)[n - 2];
     const row = { sym: s, last: base.c[n - 1], chg: (base.c[n - 1] / base.c[n - 2] - 1) * 100, vol: base.v[n - 1], rvol: av ? base.v[n - 1] / av : NaN, ago };
-    for (const { c, k } of cmps) { const t = c.tf && TF[c.tf].rank > TF[tf].rank ? c.tf : tf, b = byTf.get(t); row['c' + k] = b ? leftValue(c, b) : NaN; }
+    for (const { c, k } of cmps) { const b = byTf.get(condTf(c, tf)); row['c' + k] = b ? leftValue(c, b) : NaN; }
     out.push({ sym: s, row, daily: tf === '1d' ? base : null });
   }
   return out;
 }
 
-function draw(rs, tf, errors, filters, universe) {
+function draw(rs, tf, errors, filters, universe, left = []) {
   clear(resEl);
   const what = [describeFilters(filters), rs.conds.length ? describeRuleset(rs, tf) : ''].filter(Boolean).join('  AND  ');
   const sorted = () => rows.slice().sort((a, b) => { const x = a[sortK], y = b[sortK]; return (typeof x === 'string' ? x.localeCompare(y) : (x != null && x === x ? x : -Infinity) - (y != null && y === y ? y : -Infinity)) * (desc ? -1 : 1); });
   resEl.append(h('div', { class: 'row' }, h('h2', null, `${rows.length} match${rows.length === 1 ? '' : 'es'} · ${universe} · ${tfLabel(tf)}`), h('span', { class: 'spacer' }),
-    rows.length ? h('button', { title: 'Download these matches as a CSV file', onclick: () => downloadText(`scan-${tf}-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([cols.map((c) => c.label), ...sorted().map((r) => cols.map((c) => (typeof r[c.k] === 'number' ? +r[c.k].toFixed(4) : r[c.k])))]), 'text/csv') }, 'Export CSV') : null,
+    rows.length ? h('button', { title: 'Download these matches as a CSV file', onclick: () => downloadText(`scan-${tf}-${new Date().toISOString().slice(0, 10)}.csv`, toCsv([cols.map((c) => c.label), ...sorted().map((r) => cols.map((c) => csvNum(r[c.k])))]), 'text/csv') }, 'Export CSV') : null,
     rows.length ? h('button', { title: rows.length > SAVE_CAP ? `Saves the first ${SAVE_CAP} by the sorted column` : '', onclick: () => {
       // the watchlist shows a quote for every symbol it holds: keep it to a size that can
       const keep = sorted().slice(0, SAVE_CAP).map((r) => r.sym);
@@ -196,6 +216,7 @@ function draw(rs, tf, errors, filters, universe) {
     h('p', { class: 'hint' }, what));
   const nErr = Object.keys(errors || {}).length;
   if (nErr) resEl.append(h('p', { class: 'hint' }, `No data for: ${Object.keys(errors).slice(0, 60).join(', ')}${nErr > 60 ? ` and ${nErr - 60} more` : ''}`));
+  if (left.length) resEl.append(h('p', { class: 'hint' }, `Left out, their price series stopped some sessions ago: ${left.slice(0, 60).join(', ')}${left.length > 60 ? ` and ${left.length - 60} more` : ''}`));
   if (!rows.length) { resEl.append(h('div', { class: 'empty' }, 'No symbols meet these conditions right now.')); return; }
   const tbl = h('table', { class: 'grid' });
   const paint = () => {

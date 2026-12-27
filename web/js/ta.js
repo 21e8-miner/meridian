@@ -536,7 +536,7 @@ export function cleanParams(def, params) {
     if (q.type) { if (q.type === 'select' && !q.options.includes(p[q.k])) p[q.k] = q.def; continue; }
     let v = Number(p[q.k]);
     if (!Number.isFinite(v)) v = q.def;
-    if ((q.step || 1) >= 1) v = Math.round(v);
+    if ((q.step || 1) >= 1) v = Math.round(v);  // a step below 1, or 'any' (custom inputs), keeps fractions
     if (q.min != null && v < q.min) v = q.min;
     if (q.max != null && v > q.max) v = q.max;
     p[q.k] = v;
@@ -544,8 +544,9 @@ export function cleanParams(def, params) {
   return p;
 }
 export function defaultParams(def) { const p = {}; for (const q of def.params) p[q.k] = q.def; return p; }
+// Labels show the settings as computed (cleanParams), never a typed value the maths did not use.
 export function paramText(def, params) {
-  const vals = def.params.filter((q) => !q.hidden && (q.type !== 'source' || params[q.k] !== 'close')).map((q) => params[q.k]);
+  const p = cleanParams(def, params), vals = def.params.filter((q) => !q.hidden && (q.type !== 'source' || p[q.k] !== 'close')).map((q) => p[q.k]);
   return vals.length ? `(${vals.join(', ')})` : '';
 }
 export const indLabel = (def, params) => `${def.short || def.name}${paramText(def, params)}`;

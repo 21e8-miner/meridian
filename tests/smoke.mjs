@@ -2,6 +2,7 @@
 import * as ta from '../web/js/ta.js';
 import * as auto from '../web/js/auto.js';
 import { aggregate, alignToBase, adjust, sliceBars } from '../web/js/data.js';
+import { tabTitle } from '../web/js/util.js';
 import { dailyBars, intradayBars, cut, check, done } from './fixture.mjs';
 
 const d = dailyBars(), n = d.t.length, part = cut(d, n - 60), i5 = intradayBars();
@@ -65,4 +66,8 @@ check('fibonacci spans the swing', fb && Math.abs(fb.levels[0].p - fb.to.p) < 1e
 { const names = new Set(); for (let e = 400; e < n; e += 7) for (const p of auto.chartPatterns(d, { end: e })) names.add(p.type); check('chart patterns detected across history', names.size >= 5, [...names].join(' ')); }
 { let fired = 0, good = true; for (let e = 300; e < n; e += 3) { const c = cut(d, e), s = auto.autoSignals(c); if (s.break_res || s.break_sup) fired++; const s2 = auto.autoSignals(c); if (JSON.stringify(s) !== JSON.stringify(s2)) good = false; } check('auto signals fire and are deterministic', fired > 5 && good, `${fired} breaks`); }
 check('open gaps are unfilled', auto.openGaps(d).every((g) => { for (let k = g.i + 1; k < n; k++) if (g.dir > 0 ? d.l[k] <= g.bottom : d.h[k] >= g.top) return false; return g.top > g.bottom; }));
+// the tab's title: symbol and newest price; a stock outside regular hours shows its extended price, marked when estimated
+{ const b = { symbol: 'ZEC-USD', c: [800, 803.57] }, ext = (isEst) => ({ symbol: 'NVDA', c: [140, 141], live: { kind: 'ext', price: 142.5, isEst } });
+  check('tab title: symbol and newest price', tabTitle(b) === 'ZEC-USD 803.57 · Meridian' && tabTitle(null) === 'Meridian' && tabTitle({ symbol: 'X', c: [] }) === 'Meridian', tabTitle(b));
+  check('tab title: the extended-hours price, marked when it is an estimate', tabTitle(ext(false)) === 'NVDA 142.50 · Meridian' && tabTitle(ext(true)) === 'NVDA ≈142.50 · Meridian' && tabTitle({ symbol: 'NQ=F', c: [1, 25000.5], live: { kind: 'fill', price: 3 } }) === 'NQ=F 25,000.50 · Meridian', tabTitle(ext(true))); }
 done('smoke');

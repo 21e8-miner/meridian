@@ -6,16 +6,16 @@ import { api } from './api.js';
 
 const SAMPLES = [
   { id: 'sample-spread', name: 'EMA Spread %', code: `// Distance between a fast and a slow EMA, as a percent of price.
-const fast = input('Fast', 12);
-const slow = input('Slow', 48);
+const fast = input('Fast', 12, { step: 1, min: 1 });
+const slow = input('Slow', 48, { step: 1, min: 1 });
 const f = ta.ema(close, fast), s = ta.ema(close, slow);
 plot(f.map((v, i) => (v - s[i]) / close[i] * 100), { name: 'Spread %', style: 'hist', colorBy: 'sign' });
 hline(0);
 ` },
   { id: 'sample-chandelier', name: 'Chandelier Stop', code: `// Trailing stop: highest high of the lookback minus a multiple of ATR.
 overlay();
-const len = input('Length', 22);
-const mult = input('ATR multiple', 3);
+const len = input('Length', 22, { step: 1, min: 1 });
+const mult = input('ATR multiple', 3, { step: 0.1, min: 0 });
 const hh = ta.highest(high, len), a = ta.atr(len);
 plot(hh.map((v, i) => v - mult * a[i]), { name: 'Long stop', color: '#59c9a5' });
 ` },
@@ -23,7 +23,9 @@ plot(hh.map((v, i) => v - mult * a[i]), { name: 'Long stop', color: '#59c9a5' })
 const DOC = `Your script runs once per chart load with these in scope:
 
   open, high, low, close, volume, time   arrays, oldest first (time = seconds)
-  input(name, default)                   a number the user can edit in settings
+  input(name, default)                   a number the user can edit in settings, used as typed;
+                                         one handed to a helper as a length is a whole number
+  input(name, default, { step, min, max })   step: 1 makes it a whole number; min / max bound it
   plot(series, { name, color, style, colorBy })
         style: 'line' | 'hist' | 'dots' | 'step'      colorBy: 'sign'
   overlay()                              draw on the price pane (default: own pane)
@@ -35,6 +37,11 @@ const DOC = `Your script runs once per chart load with these in scope:
   ta.atr(n)  ta.tr()  ta.vwap(anchor)  ta.macd(a, fast, slow, signal)
   ta.bollinger(a, n, mult)  ta.crossUp(a, b)  ta.crossDown(a, b)
   ta.shift(a, k)   series delayed by k bars (k >= 0)
+
+Lengths (n, fast, slow, signal) are rounded to whole bars and are never below 1, and k is never
+below 0: a helper cannot read later bars. An input passed straight to a helper as a length is
+whole and at least 1 (0 for k) in its settings box, label and sweeps too. A length you compute
+(len * 2) is rounded inside the helper only: declare such an input with { step: 1, min: 1 }.
 
 Every plotted series must have one value per bar; use NaN where undefined.
 Use only data at or before index i to compute value i, or scans and backtests
@@ -52,16 +59,33 @@ function synthetic(n = 320) {
   return b;
 }
 
-function execute(fn, bars, params) {
-  const rec = { inputs: [], plots: [], levels: [], overlay: false };
+// lens: { input name: floor } for the inputs that are bar counts (see lengthInputs); trace: find them.
+function execute(fn, bars, params, lens, trace) {
+  const rec = { inputs: [], plots: [], levels: [], overlay: false, lens: {} }, tags = new Map();
+  // Every length and offset a script hands a helper is made whole and kept at or above its floor
+  // here, whatever the setting or the script's own arithmetic gave: a negative one would index
+  // a[i - len] forward in time, and a scan or backtest on the indicator would trade on the future.
+  const bars_ = (v, min, what) => { if (tags.has(v)) { const k = tags.get(v); rec.lens[k] = Math.max(rec.lens[k] || 0, min); } const x = Math.round(Number(v)); if (x !== x) throw new Error(`${what} needs a number of bars, got ${v}`); return Math.max(min, x); };
+  const len = (v, what) => bars_(v, 1, what);
   const ta = {
-    sma: T.sma, ema: T.ema, wma: T.wma, hma: T.hma, rma: T.rma, stdev: T.stdev, highest: T.highest, lowest: T.lowest, zscore: T.zscore,
-    rsi: T.rsi, roc: T.roc, change: T.change, linreg: (a, n) => T.linreg(a, n).value, atr: (n = 14) => T.atr(bars, n), tr: () => T.trueRange(bars),
-    vwap: (anchor) => T.vwap(bars, anchor), macd: T.macd, bollinger: T.bollinger, crossUp: T.crossUp, crossDown: T.crossDown,
-    shift: (a, k = 1) => a.map((_, i) => (i - k >= 0 ? a[i - k] : NaN)),
+    change: (a, n = 1) => T.change(a, len(n, 'ta.change')), linreg: (a, n) => T.linreg(a, len(n, 'ta.linreg')).value, atr: (n = 14) => T.atr(bars, len(n, 'ta.atr')), tr: () => T.trueRange(bars),
+    vwap: (anchor) => T.vwap(bars, anchor), macd: (a, f, s, g) => T.macd(a, len(f, 'ta.macd'), len(s, 'ta.macd'), len(g, 'ta.macd')), bollinger: (a, n, m) => T.bollinger(a, len(n, 'ta.bollinger'), m), crossUp: T.crossUp, crossDown: T.crossDown,
+    shift: (a, k = 1) => { const d = bars_(k, 0, 'ta.shift'); return a.map((_, i) => (i - d >= 0 ? a[i - d] : NaN)); },
   };
+  for (const k of ['sma', 'ema', 'wma', 'hma', 'rma', 'stdev', 'highest', 'lowest', 'zscore', 'rsi', 'roc']) ta[k] = (a, n) => T[k](a, len(n, 'ta.' + k));
   fn(bars.o, bars.h, bars.l, bars.c, bars.v, bars.t, ta,
-    (name, def) => { rec.inputs.push({ name: String(name), def: Number(def) }); const v = params ? params[String(name)] : undefined; return v == null || v !== v ? Number(def) : Number(v); },
+    (name, def, opts) => {
+      // A setting is used as typed unless the script asks for more: { step: 1 } makes it a whole number, min / max bound it.
+      const o = opts && typeof opts === 'object' ? opts : {}, q = { k: String(name), label: String(name), def: Number(def), step: Number(o.step) > 0 ? Number(o.step) : 'any' };
+      for (const b of ['min', 'max']) if (o[b] != null && Number.isFinite(Number(o[b]))) q[b] = Number(o[b]);
+      // An input the helpers use as a bar count is one in its descriptor, whatever the script declared, so
+      // the settings box, label, formula text and sweep rows show the number the helper runs.
+      if (lens && lens[q.k] != null) { q.step = 1; q.min = Math.max(lens[q.k], Math.ceil(q.min == null ? lens[q.k] : q.min)); if (q.max != null) q.max = Math.max(q.min, Math.floor(q.max)); }
+      rec.inputs.push(q);
+      // Tracing: each input gets a value nothing else in the script will produce, to be recognised in a helper.
+      if (trace) { const t = q.def + (2 * rec.inputs.length - 1) / 8192; if (t === t && t !== q.def && !tags.has(t)) tags.set(t, q.k); return t; }
+      return T.cleanParams({ params: [q] }, params && params[q.k] != null ? { [q.k]: params[q.k] } : null)[q.k];
+    },
     (series, opts = {}) => { rec.plots.push({ series, ...opts }); },
     (v) => rec.levels.push(Number(v)),
     (v = true) => { rec.overlay = !!v; });
@@ -71,15 +95,24 @@ function execute(fn, bars, params) {
   return rec;
 }
 
+// Which inputs reach a length or offset argument of a helper unchanged, and the lowest value that
+// helper runs (1 for a length, 0 for ta.shift). Found by running the script once with a marked value
+// per input, not by matching defaults (a multiple of 3 beside ta.sma(close, 3) is not a length). A
+// value the script derives (len * 2) is not the input: that input stays as declared and the helper
+// clamps what it is handed. A script that cannot run on the marked values keeps its inputs as declared.
+function lengthInputs(fn) { try { return execute(fn, synthetic(), null, null, true).lens; } catch { return {}; } }
+
 export function compile(s) {
   const fn = new Function('open', 'high', 'low', 'close', 'volume', 'time', 'ta', 'input', 'plot', 'hline', 'overlay', '"use strict";\n' + s.code);
-  const probe = execute(fn, synthetic(), null);
+  const lens = lengthInputs(fn), probe = execute(fn, synthetic(), null, lens);
   return {
     id: slug(s), name: s.name, short: s.name, group: 'Custom', overlay: probe.overlay, rev: Date.now(),
-    params: probe.inputs.map((q) => ({ k: q.name, label: q.name, def: q.def, step: Number.isInteger(q.def) ? 1 : 0.1 })),
+    // no rounding inferred from a whole default: input('ATR multiple', 3) must be able to take 2.5.
+    // Whole and floored only where a helper takes the input as a bar count (lengthInputs).
+    params: probe.inputs,
     outputs: probe.plots.map((p, i) => ({ k: 'p' + i, label: p.name || `Plot ${i + 1}`, color: p.color || T.PALETTE[i % T.PALETTE.length], style: p.style || 'line', colorBy: p.colorBy })),
     levels: probe.levels,
-    calc: (bars, params) => { const r = execute(fn, bars, params); return Object.fromEntries(r.plots.map((p, i) => ['p' + i, p.series])); },
+    calc: (bars, params) => { const r = execute(fn, bars, params, lens); return Object.fromEntries(r.plots.map((p, i) => ['p' + i, p.series])); },
   };
 }
 
@@ -98,7 +131,7 @@ function draw() {
   const left = h('div', { class: 'col cfg' }), right = h('div', { class: 'col res' });
   el.append(h('div', { class: 'cols' }, left, right));
   left.append(h('h2', null, 'Indicator Studio'), h('p', { class: 'hint' }, 'Write an indicator in JavaScript. Once saved it appears under “Custom” everywhere indicators are used: charts, scans, strategies and alerts.'),
-    h('div', { class: 'row' }, h('button', { onclick: () => { const s = { id: uid(), name: 'My indicator', code: `// Describe your idea, then plot it.\nconst len = input('Length', 20);\nplot(ta.sma(close, len), { name: 'Average' });\noverlay();\n` }; scripts.push(s); sel = s; persist(); draw(); } }, '+ New indicator')));
+    h('div', { class: 'row' }, h('button', { onclick: () => { const s = { id: uid(), name: 'My indicator', code: `// Describe your idea, then plot it.\nconst len = input('Length', 20, { step: 1, min: 1 });\nplot(ta.sma(close, len), { name: 'Average' });\noverlay();\n` }; scripts.push(s); sel = s; persist(); draw(); } }, '+ New indicator')));
   for (const s of scripts) left.append(h('div', { class: 'list-item' + (s === sel ? ' sel' : ''), style: { cursor: 'pointer' }, onclick: () => { sel = s; draw(); } },
     h('div', { class: 't' }, h('b', null, s.name), h('small', null, T.IND.has(slug(s)) ? 'compiled' : 'not compiled')),
     h('button', { class: 'icon-btn', title: 'Delete', onclick: (e) => { e.stopPropagation(); scripts = scripts.filter((x) => x !== s); T.unregisterIndicator(slug(s)); if (sel === s) sel = scripts[0] || null; persist(); api.refreshCharts(); draw(); } }, '✕')));

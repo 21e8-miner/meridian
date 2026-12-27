@@ -3,6 +3,7 @@
 // No DOM here, so tests can import it.
 import { runBacktest, summarize } from './engine.js';
 import { simulate, engineOpts } from './sim.js';
+import { sweepValues } from './conditions.js';
 
 // Strategy and buy & hold return for each calendar year in the test window.
 export function yearly(base, res) {
@@ -19,6 +20,7 @@ export function yearly(base, res) {
 }
 
 // Every number in a strategy that can be varied: risk settings, compared values, indicator settings.
+// step is always a number: a custom input's step 'any' (fractions allowed) becomes 0.1, so callers can compare and add it.
 export function knobs(c, IND, defaultParams) {
   const out = [];
   for (const [k, label] of [['stopPct', 'Stop loss %'], ['targetPct', 'Take profit %'], ['trailPct', 'Trailing stop %'], ['maxBars', 'Max bars held']]) out.push({ label, path: [k], step: k === 'maxBars' ? 1 : 0.5 });
@@ -30,7 +32,7 @@ export function knobs(c, IND, defaultParams) {
         if (o.type === 'num') out.push({ label: `${name} #${i + 1} · compared value`, path: [which, 'conds', i, side, 'value'], step: Number.isInteger(Number(o.value)) ? 1 : 0.1 });
         else if (o.type === 'ind') {
           const def = IND.get(o.id); if (!def) continue;
-          for (const p of def.params) if (!p.hidden && !p.type) out.push({ label: `${name} #${i + 1} · ${def.short || def.name} ${p.label.toLowerCase()}`, path: [which, 'conds', i, side, 'params', p.k], step: p.step || 1, fallback: defaultParams(def)[p.k] });
+          for (const p of def.params) if (!p.hidden && !p.type) out.push({ label: `${name} #${i + 1} · ${def.short || def.name} ${p.label.toLowerCase()}`, path: [which, 'conds', i, side, 'params', p.k], step: Number(p.step) > 0 ? Number(p.step) : p.step === 'any' ? 0.1 : 1, fallback: defaultParams(def)[p.k] });
         }
       }
     });
@@ -46,6 +48,8 @@ export function setPath(o, path, v) { let x = o; for (let i = 0; i < path.length
  * returns compound to the run's total. A trade is counted in the part where it was entered.
  */
 export function sweep(base, byTf, c, knob, values) {
+  // one row per setting as run, labelled with it, whoever calls: 20.4 and 20 are the same run of a length
+  values = sweepValues(c, knob, values);
   const rows = [], n = base.t.length;
   let split = 0, from = 0;
   for (const v of values) {

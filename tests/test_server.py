@@ -850,4 +850,161 @@ m = lambda seq: lp.measure("S", asker(seq), [0.0], threading.Lock(), sleep=naps.
 check("liquidity probe: only an answer is recorded: no such symbol is one; a server error, a throttle or a network failure that persists is not",
       m([{"dv": 5}]) == {"dv": 5} and m([herr(404)]) == {"dv": 0, "gone": True} and m([herr(502), {"dv": 7}]) == {"dv": 7}
       and m([herr(502)] * 5) is None and m([herr(429)] * 5) is None and m([OSError("net")] * 5) is None and len(naps) > 5)
+# ── audit 2026-12-26: the session's real end, old anchors, cache names, the fill around a close, stale retries ──
+class Clock_:  # server.time for a moment: a fixed time(), everything else the real module's
+    def __init__(self, t): self.t = t
+    def time(self): return self.t
+    def __getattr__(self, n): return getattr(time, n)
+real_time_, real_so_, real_gb_, real_pm_, real_cache_, real_ttl_, real_fy_, real_fh_ = server.time, server.session_open, server.get_bars, server.proxy_minutes, server.CACHE, server._ttl, server._fetch_yahoo, server._fetch_hl
+B10 = 1794927600 - 5 * 3600   # Tuesday 2026-11-17 10:00 ET as wall-clock seconds (t10 above is 15:00 on that scale)
+A16 = B10 + 6 * 3600           # 16:00, the regular close
+try:
+    server.session_open = lambda sym, now=None, lag=server.LAG_MIN: real_so_(sym, now or datetime.fromtimestamp(server.time.time(), ET), lag)
+    # 1. the provider's hourly stock bars sit on the 09:30 grid: the last one starts at 15:30 and ends at the close
+    xmas_eve = (date(2026, 12, 24).toordinal() - 719163) * 86400
+    check("session end: the calendar's close, not the last bar's start plus its interval (15:30 hourly bar, 12:30 on a short day, another market's own close)",
+          server.session_end("NVDA", A16 - 1800, "1h") == A16 and server.session_end("NVDA", A16 - 300, "5m") == A16 and server.session_end("NVDA", A16 - 3600, "1h") == A16
+          and server.session_end("NVDA", xmas_eve + 12 * 3600 + 1800, "1h") == xmas_eve + 13 * 3600 and server.session_end("HSBA.L", A16 - A16 % 86400 + 16 * 3600, "1h") == A16 - A16 % 86400 + 16 * 3600 + 1800
+          and server.session_end("NVDA", A16 - A16 % 86400, "1d") == A16)
+    check("session end: a bar that starts at or after the close keeps its width", server.session_end("NVDA", A16, "1h") == A16 + 3600 and server.session_end("NVDA", A16 - 7200, "1h") == A16 - 3600)
+    h1 = {"symbol": "NVDA", "tf": "1h", "t": [A16 - 5400, A16 - 1800], "o": [99.5, 99.8], "h": [100, 100.2], "l": [99.4, 99.7], "c": [99.8, 100.0], "v": [500, 900], "meta": {"tz": "America/New_York", "type": "EQUITY"}, "fetched": 0}
+    pr_ = [(A16, 100.5, 100.6, 100.4, 100.5, 50000), (A16 + 300, 104.0, 112.1, 104.0, 112.0, 100000), (A16 + 1200, 108.0, 108.1, 107.9, 108.0, 55000), (A16 + 1860, 108.0, 108.1, 107.9, 108.0, 100000)]
+    ex_ = {k: [r[i] for r in pr_] for i, k in enumerate("tohlcv")}
+    oh = server.splice_ext(h1, ex_, [], "1h", None, utc(A16 + 47 * 60))
+    check("hourly chart: the prints from 16:00 to 16:30 are on it, in a bar that starts at the close", oh["t"] == [A16 - 5400, A16 - 1800, A16] and oh["h"][2] == 112.1 and oh["v"][2] == 305000 and oh["o"][2] == 100.5 and oh["c"][2] == 108.0 and oh["live"]["from"] == A16, str((oh["t"][-2:], oh["h"][-1], oh["v"][-1])))
+    check("hourly chart: the last regular bar is left as it was", oh["h"][1] == 100.2 and oh["c"][1] == 100.0 and oh["v"][1] == 900)
+    o5 = server.splice_ext({**h1, "tf": "5m", "t": [A16 - 600, A16 - 300]}, ex_, [], "5m", None, utc(A16 + 47 * 60))
+    check("hourly and 5-minute charts show the same after-hours high and volume", max(o5["h"][2:]) == max(oh["h"][2:]) == 112.1 and sum(o5["v"][2:]) == sum(oh["v"][2:]))
+    jump_ = [(utc(A16 - 600 + 60 * k), 200.0, 200.0, 200.0, 200.0) if k < 15 else (utc(A16 - 600 + 60 * k), 220.0, 220.0, 220.0, 220.0) for k in range(50)]   # the proxy rises 10% at 16:05
+    oj, oj5 = (server.splice_ext({**h1, "tf": tf_, "t": tt_}, {k: [] for k in "tohlcv"}, jump_, tf_, "xyz:NVDA", utc(A16 + 30 * 60)) for tf_, tt_ in (("1h", h1["t"]), ("5m", [A16 - 600, A16 - 300])))
+    check("hourly chart, no prints: the estimate is scaled from the proxy at the close, as on the 5-minute chart", abs(oj["live"]["price"] - 110.0) < 1e-6 and oj["live"]["price"] == oj5["live"]["price"] and oj["t"][2] == A16, str(oj.get("live", {}).get("price")))
+    on_ = server.splice_ext(h1, {k: [r[i] for r in pr_ + [(A16 + 12 * 3600 + 300, 109.0, 109.5, 108.5, 109.2, 10)]] for i, k in enumerate("tohlcv")}, [], "1h", None, utc(A16 + 12 * 3600 + 600))
+    check("hourly chart: the bars after the close are on the hour, next morning's too", on_["t"][2:] == [A16, A16 + 12 * 3600], str(on_["t"]))
+    sh = {**h1, "t": [xmas_eve + 11 * 3600 + 1800, xmas_eve + 12 * 3600 + 1800]}
+    osd = server.splice_ext(sh, {k: [r[i] for r in [(xmas_eve + 13 * 3600 + 300, 104.0, 112.1, 104.0, 112.0, 7)]] for i, k in enumerate("tohlcv")}, [], "1h", None, xmas_eve + 13 * 3600 + 1200 + 5 * 3600)
+    check("hourly chart on a 13:00 close: the first later bar starts at 13:00", osd["t"][-1] == xmas_eve + 13 * 3600 and osd["h"][-1] == 112.1, str(osd["t"]))
+    # an old copy of the hourly series (Monday's) under current minutes: Tuesday's session is on the 09:30 grid, not on Monday's after-hours one
+    M0 = A16 - 86400 - 16 * 3600 + 9 * 3600 + 1800   # Monday 09:30
+    hs = {**h1, "t": [M0 + 3600 * i for i in range(7)], "o": [100.0] * 7, "h": [100.5] * 7, "l": [99.5] * 7, "c": [100.0] * 7, "v": [1000] * 7}
+    xr_ = ([(A16 - 7 * 3600 + 60 * i, 101.0, 101.1, 100.9, 101.0, 10) for i in range(30)] + [(A16 - 23400 + 60 * i, 105.0, 105.1, 104.9, 105.0, 1000) for i in range(390)]
+           + [(A16 + 60 * i, 106.0, 106.1, 105.9, 106.0, 10) for i in range(10)])   # Tuesday: pre-market from 09:00, the session, ten minutes after the close
+    os_ = server.splice_ext(hs, {k: [r[i] for r in xr_] for i, k in enumerate("tohlcv")}, [], "1h", None, utc(A16 + 12 * 60))
+    check("an old hourly copy: the next session's bars start at 09:30, 10:30 ... 15:30, with the pre-market before and the after-hours after in bars of their own",
+          os_["t"][7:] == [A16 - 7 * 3600] + [A16 - 23400 + 3600 * i for i in range(7)] + [A16] and os_["l"][8] == 104.9 and os_["v"][7:] == [300] + [60000] * 6 + [30000, 100] and os_["h"][-2] == 105.1,
+          str(([(t - A16) / 3600 for t in os_["t"][7:]], os_["v"][7:])))
+    xw_ = xr_ + [(A16 + 86400 - 23400 + 60 * i, 107.0, 107.1, 106.9, 107.0, 1000) for i in range(390)] + [(A16 + 86400 + 300, 108.0, 108.1, 107.9, 108.0, 5)]   # and Wednesday
+    ow_ = server.splice_ext(hs, {k: [r[i] for r in xw_] for i, k in enumerate("tohlcv")}, [], "1h", None, utc(A16 + 86400 + 6 * 60))
+    check("an old hourly copy, two sessions on: each session on the 09:30 grid, each stretch after a close starting at that close",
+          ow_["t"][-9:] == [A16] + [A16 + 86400 - 23400 + 3600 * i for i in range(7)] + [A16 + 86400] and ow_["v"][-9:] == [100] + [60000] * 6 + [30000, 5], str([(t - A16) / 3600 for t in ow_["t"][-9:]]))
+    asked_ = []
+    server.time = Clock_(utc(A16 + 47 * 60))
+    server.get_bars = lambda s, tf: {**ex_, "fetched": 0}
+    server.proxy_minutes = lambda coin, start: asked_.append(start) or []
+    oa = server._add_live(h1)
+    check("hourly chart: the proxy is read from the close (16:00), not from half an hour after it", asked_ == [utc(A16) - 300] and oa["t"][-1] == A16, str(asked_))
+
+    # 2. an old 1-minute anchor (the last good copy after a failed read) must not widen a real bar
+    T14 = B10 + 4 * 3600   # 14:00
+    f5 = mk([T14 - 600, T14 - 300, T14], [20000, 20000, 20000], asof=utc(T14 + 250))
+    old1 = mk([T14 - 5400 - 180 + 60 * k for k in range(3)], [20000, 20000, 20000], asof=utc(T14 - 5400 + 30), tf="1m"); old1["stale"] = True   # ends 12:30
+    dip_ = [(utc(T14 - 6000 + 60 * k), 20100.0, 20100.0, 19800.0 if 20 <= k < 30 else 20095.0, 20100.0) for k in range(115)]   # 12:20 .. 14:14, a dip from 12:40 to 12:50
+    old_anchor = server.anchor_from_1m(old1)
+    now14 = utc(T14 + 14 * 60)
+    os1 = server.splice_live(f5, dip_, "NQ=F", "5m", "xyz:XYZ100", now14, old_anchor)
+    own_ = server.splice_live(f5, dip_, "NQ=F", "5m", "xyz:XYZ100", now14)
+    check("an anchor older than the chart's own newest print is not used: the fill is the one from the chart's own last print", old_anchor == (T14 - 5400, 20000) and os1 == own_ and os1["live"]["anchor"] == T14 + 250 and min(os1["l"]) >= 19990, str((os1["l"][2], os1["live"]["anchor"])))
+    check("the shared anchor is still used when it is current (under two minutes behind the chart's newest print), and never from before the newest real bar",
+          server.fresh_anchor((T14 + 240, 1.0), f5, 2, T14 + 250, "5m") == (T14 + 240, 1.0) and server.fresh_anchor((T14 + 130, 1.0), f5, 2, T14 + 250, "5m") == (T14 + 130, 1.0) and server.fresh_anchor((T14 + 129, 1.0), f5, 2, T14 + 250, "5m") is None
+          and server.fresh_anchor((T14 - 60, 1.0), f5, 2, T14 + 20, "5m") is None and server.fresh_anchor((T14, 1.0), f5, 2, T14 + 20, "5m") == (T14, 1.0) and server.fresh_anchor(None, f5, 2, T14 + 250, "5m") is None)
+    real_fa_ = server.fresh_anchor
+    try:
+        server.fresh_anchor = lambda a, *r: a   # were an old anchor to get through: nothing from before bar k may fold into it
+        og = server.splice_live(f5, dip_, "NQ=F", "5m", "xyz:XYZ100", now14, old_anchor)
+    finally:
+        server.fresh_anchor = real_fa_
+    check("no projected minute from before the newest real bar is folded into it", og["l"][2] >= 19990 and og["t"][:3] == f5["t"] and og["l"][:2] == f5["l"][:2], str(og["l"][:3]))
+    asked_.clear()
+    server.time = Clock_(now14)
+    server.get_bars = lambda s, tf: old1
+    server.proxy_minutes = lambda coin, start: asked_.append(start) or [r for r in dip_ if r[0] >= start]
+    ol = server._add_live(f5)
+    check("a stale 1-minute copy: the 14:00 bar keeps its low, and the proxy is asked from the chart's own print, not for two hours", ol["l"][2] >= 19990 and ol["live"]["anchor"] == T14 + 250 and asked_ == [utc(T14 + 250) - 300], str((ol["l"][2], asked_)))
+    f1h = mk([T14 - 3600, T14], [20000, 20000], asof=utc(T14 + 250), tf="1h"); server.get_bars = lambda s, tf: mk([T14 - 120, T14 - 60, T14], [20000, 20000, 20000], asof=utc(T14 + 30), tf="1m")
+    check("a 1-minute copy read minutes before the chart's bars: not used either", server._add_live(f1h)["live"]["anchor"] == T14 + 250)
+
+    # 4. futures around the close: the delayed feed is ~10 minutes short, so the estimate stays until it has caught up
+    T1650 = B10 + 6 * 3600 + 50 * 60
+    late = mk([T1650 - 600, T1650 - 300, T1650], [20000, 20000, 20000], asof=utc(T1650 + 270))
+    up_ = [(utc(T1650 - 600 + 60 * k), 20100.0 + k, 20101.0 + k, 20099.0 + k, 20101.0 + k) for k in range(60)]   # 16:40 .. 17:39, rising
+    def fill_at(wall_t):
+        asked_.clear(); server.time = Clock_(utc(wall_t))
+        def no_1m(s, tf): raise RuntimeError("throttled")
+        server.get_bars = no_1m
+        server.proxy_minutes = lambda coin, start: asked_.append(start) or [r for r in up_ if r[0] <= utc(wall_t)]
+        return server._add_live(late)
+    a1659, a1700, a1705, a1709 = fill_at(T1650 + 9 * 60), fill_at(T1650 + 10 * 60), fill_at(T1650 + 15 * 60), fill_at(T1650 + 19 * 60)
+    check("futures, minutes after the 17:00 close: the estimate bar of 16:55 stays on the chart", all("live" in x and x["t"][-1] == T1650 + 300 for x in (a1659, a1700, a1705, a1709)) and a1705["c"][-1] == a1700["c"][-1] > 20000, str([(x["t"][-1] - T1650, x["c"][-1]) for x in (a1659, a1700, a1705, a1709)]))
+    check("... and nothing is estimated inside the break", all(t < T1650 + 600 for x in (a1700, a1705, a1709) for t in x["t"]))
+    late_out = fill_at(T1650 + 35 * 60); n_late = len(asked_)
+    wk = fill_at(T1650 + 4 * 86400 - 5 * 3600); n_wk = len(asked_)   # Saturday noon
+    check("futures: once the feed has caught up, and at the weekend, the proxy is not asked at all", late_out is late and n_late == 0 and wk is late and n_wk == 0)
+    server.get_bars, server.proxy_minutes = real_gb_, real_pm_
+    jobs_ = Side_(); real_side2_, server._side = server._side, jobs_
+    try:
+        server.time = Clock_(utc(T1650 + 15 * 60)); server.warm("NQ=F", "5m"); j1705 = sorted(jobs_.jobs); jobs_.jobs = []
+        server.time = Clock_(utc(T1650 + 35 * 60)); server.warm("NQ=F", "5m"); j1725 = sorted(jobs_.jobs)
+    finally:
+        server._side = real_side2_
+    check("warm follows the fill: at 17:05 a future's minutes and proxy, at 17:25 nothing", j1705 == [("get_bars", "NQ=F"), ("proxy_minutes", "xyz:XYZ100")] and j1725 == [], str((j1705, j1725)))
+    server.time = real_time_
+
+    # 3. the disk cache: one file per symbol, and a file is only ever a copy of the symbol asked for
+    import tempfile as tf_, shutil as sh_, json as js_
+    server.CACHE = tf_.mkdtemp(prefix="meridian-test-")
+    names_ = ["XYZ:SP500", "XYZ_SP500", "XYZ SP500", "XYZ/SP500", "M&M.NS", "M_M.NS", "A%3AB", "A:B"]
+    paths_ = [server._disk_path(s, "1d") for s in names_]
+    check("cache files: different symbols never share a file, every file stays in its timeframe's folder", len(set(paths_)) == len(names_) and all(os.path.dirname(p) == os.path.join(server.CACHE, "1d") for p in paths_ + [server._disk_path("../../X", "1d")]), str([os.path.basename(p) for p in paths_]))
+    check("cache files: ordinary symbols keep their plain names", [os.path.basename(server._disk_path(s, "5m")) for s in ("NQ=F", "^GSPC", "BRK-B", "BTC-USD", "7203.T", "EURUSD=X")] == ["NQ=F.json", "^GSPC.json", "BRK-B.json", "BTC-USD.json", "7203.T.json", "EURUSD=X.json"])
+    ser_ = lambda s, tf: {"symbol": s, "tf": tf, "t": [86400], "o": [1.0], "h": [1.0], "l": [1.0], "c": [1.0], "v": [1], "meta": {}, "fetched": time.time()}
+    def gone_(s, tf): raise RuntimeError("No data found, symbol may be delisted")
+    server._ttl = lambda s, tf: 1800.0
+    server._fetch_hl, server._fetch_yahoo = ser_, gone_
+    perp_ = server.get_bars("xyz:sp500", "1d")
+    def ask_(s):
+        try: return server.get_bars(s, "1d")["symbol"]
+        except RuntimeError as e: return "error: " + str(e)
+    got_ = [ask_("XYZ_SP500"), ask_("xyz sp500"), ask_("XYZ/SP500")]
+    check("cache: after the perp was loaded, a look-alike symbol is not answered with the perp's bars", perp_["symbol"] == "XYZ:SP500" and all(g.startswith("error: No data found") for g in got_), str(got_))
+    os.makedirs(os.path.join(server.CACHE, "1d"), exist_ok=True)
+    for age_ in (0, 5 * 86400):   # a file left under the old shared name: fresh, then five days old
+        with open(server._disk_path("XYZ_SP500", "1d"), "w") as f_: js_.dump({**ser_("XYZ:SP500", "1d"), "fetched": time.time() - age_}, f_)
+        server._mem.pop(("XYZ_SP500", "1d"), None)
+        server._fetch_yahoo = gone_; r1_ = ask_("XYZ_SP500")
+        check("cache: a file holding another symbol's series is not served, fresh or as the last good copy (%d days old)" % (age_ // 86400), r1_.startswith("error: No data found"), r1_)
+    server._fetch_yahoo = ser_
+    check("cache: the symbol asked for is fetched and kept under its own name, and read back from disk", ask_("XYZ_SP500") == "XYZ_SP500" and js_.load(open(server._disk_path("XYZ_SP500", "1d")))["symbol"] == "XYZ_SP500" and js_.load(open(server._disk_path("XYZ:SP500", "1d")))["symbol"] == "XYZ:SP500"
+          and (server._mem.pop(("XYZ:SP500", "1d")), setattr(server, "_fetch_hl", gone_), ask_("XYZ:SP500"))[2] == "XYZ:SP500")
+
+    # 5. a last good copy is asked for again ~20 s later, whatever the ttl has become in between
+    calls_ = []; ttl_ = [12.0]; fail_ = [False]
+    def flaky_(s, tf):
+        calls_.append(s)
+        if fail_[0]: raise RuntimeError("HTTP 429")
+        return {**ser_(s, tf), "c": [float(len(calls_))]}
+    server._ttl, server._fetch_yahoo = (lambda s, tf: ttl_[0]), flaky_
+    key_ = ("RETRY", "5m")
+    back_ = lambda sec: server._mem.__setitem__(key_, (server._mem[key_][0] - sec, server._mem[key_][1]))   # let `sec` seconds pass for this entry
+    g1 = server.get_bars("RETRY", "5m"); back_(13); fail_[0] = True
+    g2 = server.get_bars("RETRY", "5m")                       # 16:19:50: the read fails, the last good copy is served
+    ttl_[0] = 1800.0; fail_[0] = False                       # 16:20: the session's ttl ends; the provider is well again
+    back_(10); g3 = server.get_bars("RETRY", "5m"); n3 = len(calls_)
+    back_(15); g4 = server.get_bars("RETRY", "5m")           # 25 s after the failure
+    check("a failed read serves the last good copy, flagged, and does not ask again within 20 s", g2.get("stale") is True and g2["c"] == g1["c"] and "stale" not in g1 and g3.get("stale") is True and n3 == 2)
+    check("... and asks again once 20 s have passed, though the ttl rose from 12 s to 1800 s in between", len(calls_) == 3 and "stale" not in g4 and g4["c"] == [3.0], str((len(calls_), g4.get("stale"))))
+    fail_[0] = True; ttl_[0] = 12.0; back_(13); g5 = server.get_bars("RETRY", "5m"); back_(25); g6 = server.get_bars("RETRY", "5m")
+    check("a provider that stays down is asked every ~20 s, and the copy stays flagged", g5.get("stale") is True and g6.get("stale") is True and g6["c"] == [3.0] and len(calls_) == 5, str(len(calls_)))
+finally:
+    if server.CACHE != real_cache_: sh_.rmtree(server.CACHE, ignore_errors=True)
+    server.time, server.session_open, server.get_bars, server.proxy_minutes, server.CACHE, server._ttl, server._fetch_yahoo, server._fetch_hl = real_time_, real_so_, real_gb_, real_pm_, real_cache_, real_ttl_, real_fy_, real_fh_
+    for k_ in [k for k in server._mem if k[0] in ("XYZ:SP500", "XYZ_SP500", "XYZ SP500", "XYZ/SP500", "RETRY")]: server._mem.pop(k_, None)
 print("all passed" if not fails else f"{fails} FAILED"); sys.exit(1 if fails else 0)

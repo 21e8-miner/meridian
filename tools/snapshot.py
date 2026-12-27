@@ -23,6 +23,8 @@ Two tiers, so the data set can be wide without hammering the provider:
             history, for the other US stocks over $2B, smaller ones,
             other ETFs that trade enough and the members of world indexes (web/universe.json
             "broad" and "intl"; see tools/make_universe.py). Refreshed the same way, less often.
+            A world index's members are also refreshed once after their own market's close when
+            New York is shut then (Asia every morning, every market on a US holiday).
 
 A refresh asks for the last few bars only and joins them onto the carried history, unless that
 history no longer matches (a split or a dividend restates it), is a week old, or does not reach as
@@ -160,10 +162,47 @@ def session_state(now: float, day: int | None, trading: bool, closed: float) -> 
     return False, min(closed, datetime(d.year, d.month, d.day, m // 60, m % 60, tzinfo=server.ET).timestamp())
 
 
-def due_score(stamp: float | None, tf: str, now: float, trading: bool, closed: float | None = None, targets: dict | None = None) -> float:
+# World index (web/universe.json "intl") -> its market's time zone and the minute of the day its
+# close, closing auction included, is over. Weekdays only: no holiday lists, since a refresh on a
+# day a market was shut is one small request a symbol that changes nothing.
+MARKET_CLOSE = {
+    "FTSE 100": ("Europe/London", 16 * 60 + 35), "DAX 40": ("Europe/Berlin", 17 * 60 + 35), "CAC 40": ("Europe/Paris", 17 * 60 + 35),
+    "AEX": ("Europe/Amsterdam", 17 * 60 + 35), "IBEX 35": ("Europe/Madrid", 17 * 60 + 35), "FTSE MIB": ("Europe/Rome", 17 * 60 + 35),
+    "SMI": ("Europe/Zurich", 17 * 60 + 30), "OMX Stockholm 30": ("Europe/Stockholm", 17 * 60 + 30),
+    "Nikkei 225": ("Asia/Tokyo", 15 * 60 + 30), "Hang Seng": ("Asia/Hong_Kong", 16 * 60 + 10), "NIFTY 50": ("Asia/Kolkata", 15 * 60 + 30),
+    "S&P/ASX 200": ("Australia/Sydney", 16 * 60 + 15), "S&P/TSX 60": ("America/Toronto", 16 * 60),
+}
+_WALL: dict = {}  # time zone -> server._wall_fn(zone), which keeps its own cache of offsets
+
+
+def own_close_missed(stamp: float, market: str | None, now: float) -> bool:
+    """Was this copy of a world-index member read before its own market's newest finished session
+    was final (the close in MARKET_CLOSE + SETTLE, on a weekday)? Compared on that market's wall
+    clock. False for a market not listed, so a US symbol is never touched by this rule."""
+    spec = MARKET_CLOSE.get(market) if market else None
+    if not spec:
+        return False
+    zone, minute = spec
+    wall = _WALL.get(zone)
+    if wall is None:
+        wall = _WALL[zone] = server._wall_fn(zone)
+    w = wall(now)
+    day = w // 86400
+    for _ in range(8):  # back to the last weekday whose close has settled
+        final = day * 86400 + minute * 60 + SETTLE
+        if (day + 3) % 7 < 5 and final <= w:  # 1970-01-01 was a Thursday
+            return wall(stamp) < final
+        day -= 1
+    return False
+
+
+def due_score(stamp: float | None, tf: str, now: float, trading: bool, closed: float | None = None, targets: dict | None = None, market: str | None = None) -> float:
     """How overdue a series is: >= 1 means refresh it, larger means sooner. `trading` says the
     stock market is in session right now (false on holidays, whatever the clock says); `closed`
-    is when its last session ended (by the calendar if not given: a holiday needs it given)."""
+    is when its last session ended (by the calendar if not given: a holiday needs it given).
+    `market`: the world index a symbol belongs to (MKT_OF), None for everything else. Its market
+    trades while New York is shut (overnight, on a US holiday), so with New York shut it is also
+    due, once, when its copy predates its own market's last close: see own_close_missed."""
     if not stamp:
         return float("inf")
     if stamp < 0:  # the provider had nothing for it at -stamp: leave it alone for a while
@@ -171,14 +210,22 @@ def due_score(stamp: float | None, tf: str, now: float, trading: bool, closed: f
     if trading:
         return (now - stamp) / (targets or EXT_TARGET)[tf]
     # market shut: only a copy taken before the last session's bars were final still needs a fetch
-    return 1.0 + (now - stamp) / 86400 if stamp < (last_close(now) if closed is None else closed) + SETTLE else 0.0
+    if stamp < (last_close(now) if closed is None else closed) + SETTLE:
+        return 1.0 + (now - stamp) / 86400
+    try:
+        own = own_close_missed(stamp, market, now)
+    except Exception:
+        own = False  # an extra on top of New York's clock: whatever goes wrong in it must not stop a build
+    return 1.0 + (now - stamp) / 86400 if own else 0.0
 
 
-def plan_refresh(state: dict, keys: list, now: float, budget: int, trading: bool, closed: float | None = None, targets: dict | None = None):
+def plan_refresh(state: dict, keys: list, now: float, budget: int, trading: bool, closed: float | None = None, targets: dict | None = None, markets: dict | None = None):
     """Split extended series into (refresh from the provider, carry over from the previous build).
     Series the site lacks always refresh; the rest by how overdue they are, up to `budget`.
-    Series the provider recently had nothing for are in neither list."""
-    scored = [(due_score(state.get(f"{s}|{tf}"), tf, now, trading, closed, targets), s, tf) for s, tf in keys]
+    Series the provider recently had nothing for are in neither list.
+    `markets`: symbol -> world index, for the symbols that follow their own market's close too."""
+    markets = markets or {}
+    scored = [(due_score(state.get(f"{s}|{tf}"), tf, now, trading, closed, targets, markets.get(s)), s, tf) for s, tf in keys]
     missing = [(s, tf) for sc, s, tf in scored if sc == float("inf")]
     late = sorted((x for x in scored if 1.0 <= x[0] < float("inf")), key=lambda x: -x[0])
     due = missing + [(s, tf) for _, s, tf in late[:max(0, budget)]]
@@ -806,7 +853,7 @@ def main():
             pass  # go by the clock alone
     trading, closed = session_state(now, day, trading, closed)
     due2, rest2 = plan_refresh(prev, keys2, now, b.budget, trading, closed)
-    due3, rest3 = plan_refresh(prev, keys3, now, broad_budget, trading, closed, BROAD_TARGET)
+    due3, rest3 = plan_refresh(prev, keys3, now, broad_budget, trading, closed, BROAD_TARGET, MKT_OF)
     duec, restc = plan_refresh(prev, keysc, now, int(scale * CRYPTO_BUDGET), True, closed)  # crypto never closes
     # series already published first, so their refreshes are not put off behind a large batch of
     # new ones (a widened list, a new timeframe); those take whatever time is left, and the rest of

@@ -8,7 +8,7 @@
 //   auto(break_res)
 //
 // formatRuleset(parseRuleset(text)) is stable, and parseRuleset(formatRuleset(rs)) rebuilds rs.
-import { IND, defaultParams } from './ta.js';
+import { IND, defaultParams, cleanParams } from './ta.js';
 import { TF } from './data.js';
 import { CANDLE_BY_ID, AUTO_SIGNALS } from './auto.js';
 
@@ -42,7 +42,8 @@ function operandText(o) {
     const def = IND.get(o.id);
     if (!def) s = o.id;
     else {
-      const p = { ...defaultParams(def), ...(o.params || {}) }, vis = visibleParams(def).slice();
+      // the settings as computed: sma(1500) runs as sma(1000) and is written that way
+      const p = cleanParams(def, o.params), vis = visibleParams(def).slice();
       // trailing choice settings left at their default (source = close, anchor = session) are not written
       while (vis.length && vis[vis.length - 1].type && p[vis[vis.length - 1].k] === vis[vis.length - 1].def) vis.pop();
       s = def.id + (vis.length ? `(${vis.map((q) => p[q.k]).join(', ')})` : '');
@@ -53,13 +54,17 @@ function operandText(o) {
   if (o.offset) s += `[${o.offset | 0}]`;
   return s;
 }
-export function condText(c) {
-  const tf = c.tf ? ` @${c.tf}` : '';
+// A tag at or below the chart's timeframe is not used (the condition runs on the chart's), so with
+// the chart's timeframe given it is not written either. That form is for text that is only read:
+// an editable box takes the full text (no baseTf), or parsing it back would delete the stored tag.
+const tagUsed = (c, baseTf) => !!c.tf && (!baseTf || !TF[baseTf] || (!!TF[c.tf] && TF[c.tf].rank > TF[baseTf].rank));
+export function condText(c, baseTf) {
+  const tf = tagUsed(c, baseTf) ? ` @${c.tf}` : '';
   if (c.kind === 'candle') return `candle(${c.pattern}${c.within > 1 ? ', ' + (c.within | 0) : ''})${tf}`;
   if (c.kind === 'auto') return `auto(${c.signal})${tf}`;
   return `${operandText(c.a)} ${OP_TEXT[c.op] || '>'} ${operandText(c.b)}${tf}`;
 }
-export const formatRuleset = (rs) => rs.conds.map(condText).join(rs.mode === 'any' ? ' or ' : ' and ');
+export const formatRuleset = (rs, baseTf) => rs.conds.map((c) => condText(c, baseTf)).join(rs.mode === 'any' ? ' or ' : ' and ');
 
 // ───────────────────────── parse ─────────────────────────
 function tokenize(src) {
@@ -117,7 +122,8 @@ export function parseRuleset(text) {
       eat(')');
     }
     if (!sawOut && peek() && peek().t === '.') readOut();
-    return { type: 'ind', id: def.id, params, out };
+    // stored as it will be computed (whole, within the setting's range), so text, label and maths agree
+    return { type: 'ind', id: def.id, params: cleanParams(def, params), out };
   }
   function operand() {
     let mult = null;

@@ -1,6 +1,6 @@
 // Canvas chart: price panes, indicator panes, automated overlays, user drawings, crosshair.
 // The chart is a view: the app computes indicators/analysis and hands them in.
-import { fmtPrice, fmtVol, fmtStamp, fmtNum, fmtPct, clamp, h, clear, MON, uid } from './util.js';
+import { fmtPrice, fmtVol, fmtStamp, fmtNum, fmtPct, clamp, h, clear, MON, uid, idxOfTime, timeOfIdx, lineValue } from './util.js';
 import { isIntraday, tfLabel, liveStart, estimateTest } from './data.js';
 
 const AX = 66, TH = 22;
@@ -58,7 +58,7 @@ export class Chart {
       const n = bars.t.length, d = [];
       for (let i = Math.max(1, n - 60); i < n; i++) d.push(bars.t[i] - bars.t[i - 1]);
       d.sort((a, b) => a - b);
-      this.dt = d.length ? d[Math.floor(d.length / 2)] : 86400;
+      this.dt = d.length ? d[Math.floor(d.length / 2)] : 86400; // the bar step: how long one bar lasts
       if (same && keepView) this.view.right += grew; else this.resetView();
     }
     this.buildLegend(); this.invalidate();
@@ -112,21 +112,9 @@ export class Chart {
   idxOf(x) { return this.view.right - (this.L.pw - x) / this.view.barW; }
   yOf(p) { const s = this.ms; return s.log ? s.y0 + (1 - (Math.log(p) - s.lo) / (s.hi - s.lo)) * s.hh : s.y0 + (1 - (p - s.lo) / (s.hi - s.lo)) * s.hh; }
   priceOf(y) { const s = this.ms, f = 1 - (y - s.y0) / s.hh; return s.log ? Math.exp(s.lo + f * (s.hi - s.lo)) : s.lo + f * (s.hi - s.lo); }
-  tToIdx(t) {
-    const T = this.bars.t, n = T.length;
-    if (t <= T[0]) return (t - T[0]) / this.dt;
-    if (t >= T[n - 1]) return n - 1 + (t - T[n - 1]) / this.dt;
-    let lo = 0, hi = n - 1;
-    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= t) lo = m; else hi = m; }
-    return lo + (t - T[lo]) / (T[hi] - T[lo]);
-  }
-  idxToT(i) {
-    const T = this.bars.t, n = T.length;
-    if (i <= 0) return T[0] + i * this.dt;
-    if (i >= n - 1) return T[n - 1] + (i - (n - 1)) * this.dt;
-    const f = Math.floor(i);
-    return T[f] + (i - f) * (T[f + 1] - T[f]);
-  }
+  // time <-> bar index, shared with the alerts (util.js): a line alert reads the same geometry
+  tToIdx(t) { return idxOfTime(this.bars.t, t); }
+  idxToT(i) { return timeOfIdx(this.bars.t, i); }
   ptXY(pt) { return [this.xOf(this.tToIdx(pt.t)), this.yOf(pt.p)]; }
   xyPt(x, y) { return { t: this.idxToT(this.idxOf(x)), p: this.priceOf(y) }; }
 
@@ -443,9 +431,21 @@ export class Chart {
     g.textAlign = 'left';
   }
 
+  // The bar a mirrored crosshair's time belongs to. A daily bar's time is midnight, which on an intraday
+  // chart with sessions lies after the day before's last bar: a time past the end of the bar it
+  // follows marks the next bar (that day's first), not the session before. A week or a month runs to
+  // its next bar.
+  ghostIndex(t) {
+    const T = this.bars.t, n = T.length, dt = this.dt;
+    let lo = -1, hi = n;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= t + 1e-6) lo = m; else hi = m; }
+    if (lo >= 0 && (t < T[lo] + dt || (dt > 86400 && lo < n - 1))) return lo;
+    if (dt > 86400 || lo + 1 >= n) return null;
+    return lo >= 0 || Math.floor(t / 86400) === Math.floor(T[0] / 86400) ? lo + 1 : null; // before the first bar: only its own calendar day (a daily bar's midnight), never the session before
+  }
   hoverIndex() {
     if (!this.bars) return null;
-    if (!this.mouse) { if (this.ghostT == null) return null; const g = Math.floor(this.tToIdx(this.ghostT) + 1e-9); return g >= 0 && g < this.bars.t.length ? g : null; }
+    if (!this.mouse) return this.ghostT == null ? null : this.ghostIndex(this.ghostT);
     const i = Math.round(this.idxOf(this.mouse.x));
     return i >= 0 && i < this.bars.t.length ? i : null;
   }
@@ -615,8 +615,8 @@ export class Chart {
   }
   changed() { if (this.cb.onDrawings) this.cb.onDrawings(this.drawings); this.invalidate(); }
   deleteSelected() { if (!this.sel) return false; this.drawings = this.drawings.filter((d) => d !== this.sel); this.sel = null; this.changed(); return true; }
-  // value of a drawn line at the latest bar (for line alerts)
-  lineValueAt(d, t) { if (d.type === 'hline') return d.pts[0].p; const i1 = this.tToIdx(d.pts[0].t), i2 = this.tToIdx(d.pts[1].t), i = this.tToIdx(t); return i2 === i1 ? d.pts[0].p : d.pts[0].p + ((d.pts[1].p - d.pts[0].p) * (i - i1)) / (i2 - i1); }
+  // value of a drawn line at time t, on this chart's scale (the line alerts read the same function)
+  lineValueAt(d, t) { return lineValue(this.bars.t, d, this.tToIdx(t), this.opt.log); }
 
   // ── interaction ──
   bind() {

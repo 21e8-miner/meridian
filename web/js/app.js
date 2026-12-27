@@ -1,7 +1,7 @@
 // App shell: navigation, chart panels, toolbar, drawing tools, watchlist, analysis panel.
-import { h, clear, store, bus, toast, modal, menu, uid, fmtPrice, fmtPct, fmtNum, fmtStamp, fmtTime, downloadText, parseWorkspace } from './util.js';
+import { h, clear, store, bus, toast, modal, menu, uid, fmtPrice, tabTitle, fmtPct, fmtNum, fmtStamp, fmtTime, downloadText, parseWorkspace } from './util.js';
 import { TFS, TF, tfLabel, isIntraday, getBars, getBatch, searchSymbols, alignToBase, tfsAtOrAbove, backend, availableTfs } from './data.js';
-import { IND, calcIndicator, defaultParams, indLabel, sma, rsi } from './ta.js';
+import { IND, calcIndicator, defaultParams, cleanParams, indLabel, sma, rsi } from './ta.js';
 import { autoTrendlines, autoLevels, autoFib, detectCandles, chartPatterns, openGaps } from './auto.js';
 import { Chart } from './chart.js';
 import { api } from './api.js';
@@ -39,7 +39,7 @@ const saveDrawings = (sym, list) => store.set('draw.' + sym, list.map((d) => ({ 
 // ───────────────────────── chart panel ─────────────────────────
 class Panel {
   constructor(cfg, idx) {
-    this.cfg = cfg; this.idx = idx; this.token = 0; this.bars = null; this.autoRes = {};
+    this.cfg = cfg; this.idx = idx; this.token = 0; this.bars = null; this.shown = null; this.autoRes = {}; // shown: the symbol|timeframe the chart finished a full load of
     this.el = h('div');
     this.chart = new Chart(this.el, {
       onFocus: () => setActive(idx),
@@ -52,8 +52,13 @@ class Panel {
     });
   }
   async load({ keepView = false } = {}) {
-    const { symbol, tf } = this.cfg, token = ++this.token;
-    if (!keepView) { this.chart.setBars(null); this.chart.setMessage(`Loading ${symbol}…`); }
+    const { symbol, tf } = this.cfg, token = ++this.token, key = symbol + '|' + tf, quiet = keepView;
+    // A refresh keeps the view, the drawings and the trade markers, so it can only stand in for a load of
+    // what the chart already shows. One that lands while a switch is loading (it takes over the token)
+    // or after a load failed is a full load: the old symbol's drawings would stay up and be saved under the new one.
+    if (this.shown !== key) keepView = false;
+    if (!keepView) this.shown = null;
+    if (!quiet) { this.chart.setBars(null); this.chart.setMessage(`Loading ${symbol}…`); }
     try {
       const bars = await getBars(symbol, tf, { maxAge: keepView ? (this.bars && this.bars.live ? 3000 : 10000) : 15000, adjusted: !!this.cfg.adj });
       if (token !== this.token) return;
@@ -62,7 +67,7 @@ class Panel {
       catchUp(bars);
       this.chart.setOptions({ type: this.cfg.type, log: this.cfg.log, volume: this.cfg.volume, vp: this.cfg.vp });
       if (fresh || !keepView) this.chart.setBars(bars, { keepView });
-      if (!keepView) { this.chart.setDrawings(loadDrawings(symbol)); this.chart.setTrades(this.tradesFor === symbol + '|' + tf ? this.trades : []); }
+      if (!keepView) { this.chart.setDrawings(loadDrawings(symbol)); this.chart.setTrades(this.tradesFor === key ? this.trades : []); this.shown = key; }
       this.chart.setAlertLines(alerts.priceLevels(symbol));
       if (fresh || !keepView) await this.compute();
       if (this.idx === state.active) updateStatus();
@@ -216,7 +221,8 @@ function feedStatus(b, nowUtc = Date.now() / 1000, nowWall = wallNow(b.meta.tz))
   return { text: parts.join(' · '), late, live: false };
 }
 function updateStatus() {
-  const el = $('data-status'), p = cur(), b = p && p.bars;
+  const el = $('data-status'), p = cur(), b = p && p.bars, title = tabTitle(b);
+  if (document.title !== title) document.title = title;
   if (!b) { el.textContent = ''; el.classList.remove('late'); return; }
   const st = feedStatus(b);
   el.textContent = st.text; el.classList.toggle('late', st.late); el.classList.toggle('live', st.live);
@@ -313,7 +319,7 @@ function chartMenu(p, c) {
   const sym = p.cfg.symbol, d = c.drawing, lineLike = d && (d.type === 'trend' || d.type === 'ray' || d.type === 'hline');
   menu(c.x, c.y, [
     { label: `Alert when price crosses ${fmtPrice(c.price)}`, fn: () => { alerts.addPriceAlert(sym, c.price); toast(`Alert set on ${sym} at ${fmtPrice(c.price)}`, 'ok'); } },
-    lineLike ? { label: 'Alert when price crosses this line', fn: () => { alerts.addLineAlert(sym, p.cfg.tf, d); toast(`Line alert set on ${sym}`, 'ok'); } } : null,
+    lineLike ? { label: 'Alert when price crosses this line', fn: () => { alerts.addLineAlert(sym, p.cfg.tf, d, p.cfg.log); toast(`Line alert set on ${sym}`, 'ok'); } } : null,
     '-',
     { label: `Anchor a VWAP at ${fmtStamp(c.barT, isIntraday(p.cfg.tf))}`, fn: () => { p.cfg.inds.push(mkInd('avwap', { anchor: c.barT })); save(); p.compute(); } },
     { label: 'Add horizontal line here', fn: () => p.chart.addDrawing({ type: 'hline', pts: [{ t: c.t, p: c.price }] }) },
@@ -359,7 +365,9 @@ function indicatorSettings(p, c) {
     if (q.type === 'source' || q.type === 'select') {
       const opts = q.type === 'source' ? ['close', 'open', 'high', 'low', 'hl2', 'hlc3', 'ohlc4', 'volume'] : q.options;
       inp = h('select', { onchange: (e) => (params[q.k] = e.target.value) }, opts.map((v) => h('option', { value: v, selected: params[q.k] === v }, v)));
-    } else inp = h('input', { type: 'number', step: q.step || 1, min: q.min, value: params[q.k], onchange: (e) => (params[q.k] = Number(e.target.value)) });
+    } else inp = h('input', { type: 'number', step: q.step || 1, min: q.min, max: q.max, value: cleanParams(def, params)[q.k],
+      // the box shows and stores the value the maths will use (bounded, whole where it is a count), not the one typed
+      onchange: (e) => (params[q.k] = e.target.value = cleanParams(def, { ...params, [q.k]: e.target.value === '' ? NaN : Number(e.target.value) })[q.k]) });
     form.append(h('label', null, q.label), inp);
   }
   form.append(h('label', { title: 'Compute on a higher timeframe and overlay it here. Values step when the higher bar closes.' }, 'Timeframe'),
@@ -416,11 +424,13 @@ function tickWatchlist() {
     px.textContent = fmtPrice(q.last); px.className = 'px' + (q.note ? (q.est ? ' est' : ' ext') : ''); px.title = q.note || ''; ch.textContent = fmtPct(q.chg); ch.className = 'ch ' + (q.chg >= 0 ? 'up' : 'dn');
   }
 }
+let wlSeq = 0; // only the newest refresh may rebuild what the rows follow: an older list's answer can arrive last
 async function refreshQuotes() {
-  const syms = wl.lists[wl.cur] || [];
+  const syms = wl.lists[wl.cur] || [], seq = ++wlSeq;
   if (!syms.length) { wl.follow.clear(); wl.prints.clear(); syncStream(); return; } // an empty list follows nothing
   try {
     const { bars } = await getBatch(syms, '1d', { limit: 30, maxAge: 55000, live: true });
+    if (seq !== wlSeq) return;
     wl.follow.clear(); wl.prints.clear();
     for (const [s, b] of bars) {
       const n = b.c.length; if (n < 2) continue;
