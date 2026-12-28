@@ -213,7 +213,10 @@ check('csv quoting', toCsv([['a', 'b,c', 'say "hi"'], [1, null, 2.5]]) === 'a,"b
 { check('the note names the tags a chart does not use', /^W is not above the chart timeframe \(M\): that condition uses/.test(unusedTagNote(parseRuleset('rsi(14) < 40 @1w and close > sma(50)'), '1mo')) && unusedTagNote(parseRuleset('rsi(14) < 40 @1w and close > sma(50)'), '1d') === '' && /^D, 1h is .*\(W\): those conditions use/.test(unusedTagNote(parseRuleset('rsi(14) < 40 @1d and close > sma(50) @1h and close > 1 @1mo and close > 2 @1w'), '1w')) && unusedTagNote(parseRuleset('close > 1'), '1w') === '', unusedTagNote(parseRuleset('rsi(14) < 40 @1w and close > sma(50)'), '1mo'));
   class El { constructor(tag) { this.nodeType = 1; this.tag = tag; this.kids = []; this.style = {}; this.className = ''; this.on = {}; this.attrs = {}; this._t = ''; }
     append(...k) { this.kids.push(...k); } addEventListener(e, f) { (this.on[e] ||= []).push(f); } setAttribute(k, v) { this.attrs[k] = v; }
-    get firstChild() { return this.kids[0] || null; } removeChild(x) { this.kids = this.kids.filter((k) => k !== x); }
+    get firstChild() { return this.kids[0] || null; }
+    // as in a browser: a box typed in tells of its change when it is left, and also when it is taken off the page
+    blur() { if (this.typed) { this.typed = false; this.fire('change'); } }
+    removeChild(x) { for (const e of x.nodeType === 1 ? [x, ...x.all()] : []) e.blur(); if (!this.kids.includes(x)) throw new Error('no longer a child of this node'); this.kids = this.kids.filter((k) => k !== x); }
     set textContent(v) { this._t = String(v); this.kids = []; } get textContent() { return this._t + this.kids.map((k) => (k.nodeType === 3 ? k.text : k.textContent)).join(''); }
     all(out = []) { for (const k of this.kids) if (k.nodeType === 1) { out.push(k); k.all(out); } return out; }
     one(cls) { return this.all().find((e) => e.className.split(' ').includes(cls)); } fire(e, ev = {}) { for (const f of this.on[e] || []) f({ target: this, preventDefault() {}, ...ev }); } }
@@ -222,7 +225,7 @@ check('csv quoting', toCsv([['a', 'b,c', 'say "hi"'], [1, null, 2.5]]) === 'a,"b
   try {
     const rs = parseRuleset('rsi(14) < 40 @1w and close > sma(50)'); let tf = '1mo', calls = 0; const root = ruleBuilder(rs, { baseTf: () => tf, onChange: () => calls++ }), box = () => root.one('rb-formula'), note = () => root.one('rb-err').textContent;
     const shown = box().value, drawn = note();
-    box().value = shown.replace('sma(50)', 'sma(60)'); box().fire('keydown', { key: 'Enter' });
+    box().value = shown.replace('sma(50)', 'sma(60)'); box().typed = true; box().fire('keydown', { key: 'Enter' });
     check('editing the formula box keeps a tag the chart does not use, and the note is there on draw and after the edit', shown === 'rsi(14) < 40 @1w and close > sma(50)' && /^W is not above the chart timeframe \(M\)/.test(drawn) && rs.conds[0].tf === '1w' && rs.conds[1].b.params.len === 60 && box().value === 'rsi(14) < 40 @1w and close > sma(60)' && /^W is not above/.test(note()) && calls === 1, `box "${shown}" note "${drawn}" tf ${rs.conds[0].tf} after "${note()}"`);
     const tfSel = root.one('tfsel'); root.all().find((e) => e.tag === 'select' && e !== tfSel && !e.attrs.title).fire('change', { target: { value: 'all' } });
     const kept = note(), full = box().value; tf = '1d'; root.redraw();

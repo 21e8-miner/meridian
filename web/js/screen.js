@@ -10,6 +10,7 @@ import { evalRuleset, requiredTfs, newRuleset, cmp, price, num, ind } from './co
 import { TF, aggregate, sliceBars } from './data.js';
 import { stats, packFromBars, monthsBack } from './markets.js';
 import { usCloseMin } from './calendar.js';
+import { prevClose } from './util.js';
 
 export const PRESETS = {
   'Oversold bounce — RSI crosses back above 30': () => newRuleset([cmp(ind('rsi', { len: 14 }), 'xup', num(30))]),
@@ -141,20 +142,20 @@ const pctOver = (x, y) => (fin(x) && fin(y) && y > 0 ? (x / y - 1) * 100 : NaN);
 export function screenRow(daily, dv) {
   const b = sliceBars(daily, daily.t.length - 800), n = b.t.length;
   if (n < 2) return null;
-  const c = b.c[n - 1], s = stats({ t: b.t, c: b.c });
+  const c = b.c[n - 1], before = prevClose(daily), s = stats({ t: b.t, c: b.c });
   // the 52-week range by the calendar, like the Markets view: 252 bars is 36 weeks of a coin
   const yr = yearBars(b);
   let hi = NaN, lo = NaN;
   if (yr) { hi = -Infinity; lo = Infinity; for (let i = n - yr; i < n; i++) { if (b.h[i] > hi) hi = b.h[i]; if (b.l[i] < lo) lo = b.l[i]; } }
   const v = {
-    last: sig(c), chg: r2(pctOver(c, b.c[n - 2])),
+    last: sig(c), chg: r2(pctOver(c, before)),
     w1: r2(s.chg['1W']), m1: r2(s.chg['1M']), m3: r2(s.chg['3M']), ytd: r2(s.chg.YTD), y1: r2(s.chg['1Y']),
     vol: whole(b.v[n - 1]), dv: knownDv(dv != null ? dv : packFromBars(b).dv),
     rvol: r2(lastOf('rvol', b, { len: 20 })), rsi: r2(lastOf('rsi', b, { len: 14, src: 'close' })),
     s50: r2(pctOver(c, lastOf('sma', b, { len: 50, src: 'close' }))), s200: r2(pctOver(c, lastOf('sma', b, { len: 200, src: 'close' }))),
     atr: r2((lastOf('atr', b, { len: 14 }) / c) * 100),
     hi52: r2(pctOver(c, hi)), lo52: r2(pctOver(c, lo)),
-    gap: r2(pctOver(b.o[n - 1], b.c[n - 2])), day: Math.floor(b.t[n - 1] / 86400),
+    gap: r2(pctOver(b.o[n - 1], before)), day: Math.floor(b.t[n - 1] / 86400),
   };
   return SCREEN_KEYS.map((k) => v[k]);
 }

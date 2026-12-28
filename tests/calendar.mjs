@@ -1,7 +1,7 @@
 // node tests/calendar.mjs — the page's US calendar (web/js/calendar.js) and the session helpers
 // around it in web/js/static.js. tests/parity.mjs checks both against server.py date by date; these
 // are the cases with a story.
-import { usLastClose, usHoliday, usEarlyClose, futuresHalt, dayOf, clock, earlyNote } from '../web/js/calendar.js';
+import { usLastClose, usHoliday, usEarlyClose, usPhase, futuresHalt, dayOf, clock, earlyNote } from '../web/js/calendar.js';
 import * as S from '../web/js/static.js';
 import { check, done } from './fixture.mjs';
 
@@ -21,6 +21,15 @@ check('... so that Thursday evening and Friday morning are open for ES and shut 
 check('the status note is only shown while the early close is ahead', earlyNote(780, 600) === 'closes early today, 1:00 pm ET' && earlyNote(780, 780) === null && earlyNote(780, 1140) === null && earlyNote(undefined, 600) === null
   && earlyNote(555, 500) === 'closes early today, 9:15 am ET');
 check('clock: minutes of the day as a time', clock(0) === '12:00 am' && clock(555) === '9:15 am' && clock(720) === '12:00 pm' && clock(795) === '1:15 pm' && clock(870) === '2:30 pm');
+{ // the overnight session leads into a trading day: it opens on Sunday, and on the evening of a holiday
+  const w = (y, m, d, h, mi = 0) => dayOf(y, m, d) * 86400 + h * 3600 + mi * 60, is = (list) => list.filter(([want, ...a]) => usPhase(w(...a)) !== want).map(String).join(' | ');
+  const week = is([['pre-market', 2026, 12, 21, 4], ['pre-market', 2026, 12, 21, 9, 29], ['after hours', 2026, 12, 21, 16], ['after hours', 2026, 12, 21, 19, 59], ['overnight', 2026, 12, 21, 20], ['overnight', 2026, 12, 22, 3, 59], ['weekend', 2026, 12, 18, 20], ['weekend', 2026, 12, 19, 12], ['weekend', 2026, 12, 20, 19, 59], ['overnight', 2026, 12, 20, 20], ['overnight', 2026, 12, 21, 0]]);
+  check('what a time outside the session is called, through a week', week === '', week);
+  const feasts = is([['after hours', 2026, 12, 24, 13], ['after hours', 2026, 12, 24, 16, 59], ['holiday', 2026, 12, 24, 17], ['holiday', 2026, 12, 24, 21], ['holiday', 2026, 12, 25, 2], ['holiday', 2026, 12, 25, 12], ['weekend', 2026, 12, 25, 20], ['overnight', 2026, 12, 27, 20], // Christmas, a Friday
+    ['after hours', 2026, 11, 25, 18], ['holiday', 2026, 11, 25, 20], ['holiday', 2026, 11, 26, 19], ['overnight', 2026, 11, 26, 20], ['weekend', 2026, 11, 27, 17], // Thanksgiving, and the short Friday after it
+    ['holiday', 2027, 1, 17, 20, 30], ['holiday', 2027, 1, 18, 19], ['overnight', 2027, 1, 18, 20]]); // a Monday holiday: nothing opens on Sunday evening
+  check('... and around holidays and short days', feasts === '', feasts);
+}
 // a stock of another market closes by its own clock, whatever the US calendar says about the day
 const dec24 = dayOf(2026, 12, 24) * 86400;
 check('a daily bar\'s session close: 13:00 for a US stock on a short day, the market\'s own close elsewhere',

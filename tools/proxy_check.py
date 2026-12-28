@@ -1,7 +1,7 @@
 """
 python3 tools/proxy_check.py [--futures] [--stocks] [SYMBOL=COIN ...]
 
-Measures whether a Hyperliquid market is a good live proxy, the way the ones in server.py's
+Measures whether a Hyperliquid market, or a fund's own prints (COIN = yh:IWM), is a good live proxy, the way the ones in server.py's
 LIVE_PROXY and STOCK_PROXY were admitted, on the most recent data both sides offer (Yahoo keeps
 7 days of 1-minute bars; Hyperliquid its newest 5,000 1-minute candles, about 3.5 days):
 
@@ -33,7 +33,7 @@ ET = ZoneInfo("America/New_York")
 H = 600  # ten minutes
 FUTURE_GAIN, STOCK_GAIN, MIN_VOLUME, MIN_PAIRS = 4.0, 1 / 0.6, 1e6, 100
 
-# Not yet proxies (2026-11-22): futures left out before, and newly listed or newly liquid names.
+# Not proxies: futures left out (all fell short again on 2026-12-27), and names newly listed or newly liquid on 2026-11-22.
 FUTURES = {"NG=F": "xyz:NATGAS", "HG=F": "xyz:COPPER", "6E=F": "xyz:EUR", "6J=F": "xyz:JPY", "6B=F": "xyz:GBP",
            "PL=F": "xyz:PLATINUM", "PA=F": "xyz:PALLADIUM", "NKD=F": "xyz:JP225", "HO=F": "xyz:HO", "ZN=F": "xyz:TLT"}
 STOCKS = {s: "xyz:" + s for s in "COST PLTR GME IBM STRC CBRS SKHX MRNA BABA TLT BE ARM LITE EWT EWZ AMAT QCOM LLY NFLX BB".split()}
@@ -124,7 +124,7 @@ def q90(xs: list[float]) -> float:
 
 def check(symbol: str, coin: str, kind: str) -> dict:
     series, itype = yahoo_minutes(symbol, kind == "futures")
-    proxy = hl_minutes(coin)
+    proxy = yahoo_minutes(coin[3:], False)[0] if coin.startswith("yh:") else hl_minutes(coin)
     first = min(proxy) if proxy else 0
     keep = (lambda t: t >= first) if kind == "futures" else (lambda t: t >= first and not regular(t))
     proj, hold = measure(series, proxy, keep)

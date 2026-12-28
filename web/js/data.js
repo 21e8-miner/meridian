@@ -1,6 +1,8 @@
 // Price data: fetch + cache, derived timeframes, and causal higher-timeframe alignment.
 import { dayKey, weekKey, monthKey } from './ta.js';
-import { freshen, warm } from './coins.js';
+import { freshen, refine, warm } from './coins.js';
+import * as lighter from './lighter.js';
+import { prevClose } from './util.js';
 
 export const TFS = [
   { id: '1m', label: '1m', sec: 60, base: '1m' },
@@ -23,10 +25,11 @@ export function liveStart(bars) {
   for (let i = Math.max(0, n - 3000); i < n; i++) if (bars.t[i] + sec > bars.live.from) return i;
   return -1;
 }
-// Is bar i made only of estimates? (bars.live.est lists [first, last] start times of such runs)
+// Is bar i made only of estimates? (live.est lists [first, last] start times of such runs, and filled.est those between
+// the end of a shared file and the first trade the page has heard: static.js, taped)
 export function estimateTest(bars) {
-  const runs = bars && bars.live && bars.live.est;
-  if (!runs || !runs.length) return null;
+  const runs = bars ? [...((bars.filled && bars.filled.est) || []), ...((bars.live && bars.live.est) || [])] : [];
+  if (!runs.length) return null;
   const sec = TF[bars.tf].sec, base = TF[TF[bars.tf].base].sec;
   // a derived bar (4h from 1h) is an estimate only if it lies wholly inside one run
   return (i) => { const a = bars.t[i], z = a + sec - base; for (const r of runs) if (a >= r[0] && z <= r[1]) return true; return false; };
@@ -41,8 +44,15 @@ function wrap(d) {
   const b = { symbol: d.symbol, tf: d.tf, t: d.t, o: d.o, h: d.h, l: d.l, c: d.c, v: d.v, meta: d.meta || {}, stale: !!d.stale };
   if (d.a && d.a.length === d.c.length) b.a = d.a; // dividend-adjusted close (daily only)
   if (d.live) b.live = d.live; // newest bars are a live estimate: { src, from, partial, anchor, anchorAge, asof }
+  if (d.heard) b.heard = d.heard; // how much of the page's own record of its trades is on it (tape.js), and a stretch before that which is an estimate
+  if (d.filled) b.filled = d.filled;
+  if (d.fetched) b.fetched = d.fetched; // when it was read from the exchange feed, which can be minutes before it was asked for here
   return b;
 }
+
+// A copy of a series for one reader to move with trades and prints (stream.js). What the cache holds, and what
+// is derived from it, stays as it was polled: whoever reads it next starts from the poll.
+export const own = (b) => ({ ...b, ...Object.fromEntries(['t', 'o', 'h', 'l', 'c', 'v', 'a'].filter((k) => b[k]).map((k) => [k, b[k].slice()])), live: b.live && { ...b.live } });
 
 /**
  * Total-return view of daily bars: every price is scaled by adjustedClose / close, so dividends
@@ -58,7 +68,7 @@ export function adjust(bars) {
   const n = bars.t.length, o = new Array(n), hh = new Array(n), l = new Array(n);
   for (let i = 0; i < n; i++) { const f = bars.a[i] / bars.c[i]; o[i] = bars.o[i] * f; hh[i] = bars.h[i] * f; l[i] = bars.l[i] * f; }
   out = { symbol: bars.symbol, tf: bars.tf, t: bars.t, o, h: hh, l, c: bars.a, v: bars.v, meta: bars.meta, stale: bars.stale, adjusted: true };
-  if (bars.live) out.live = bars.live;
+  for (const k of ['live', 'filled', 'heard', 'fetched']) if (bars[k]) out[k] = bars[k];
   adjMemo.set(bars, out);
   return out;
 }
@@ -75,9 +85,9 @@ export function aggregate(base, tf) {
       keys[i] = d * 16 + Math.floor((base.t[i] - first) / 14400);
     }
   } else return base;
-  const out = { symbol: base.symbol, tf, t: [], o: [], h: [], l: [], c: [], v: [], meta: base.meta, stale: base.stale };
+  const out = { symbol: base.symbol, tf, t: [], o: [], h: [], l: [], c: [], v: [], meta: base.tf === '1d' ? { ...base.meta, before: prevClose(base) } : base.meta, stale: base.stale }; // (`before`: which close a quote states, stream.js)
   if (base.adjusted) out.adjusted = true;
-  if (base.live) out.live = base.live;
+  for (const k of ['live', 'filled', 'heard', 'fetched']) if (base[k]) out[k] = base[k];
   if (base.gap) out.gap = true; // a series that does not reach the present must not follow trades (coins.js)
   let cur = null, j = -1;
   for (let i = 0; i < n; i++) {
@@ -151,6 +161,7 @@ export async function universes() {
 // Which timeframes can be charted for a symbol: null means all of them (always, with a server).
 // On the shared page most symbols have no timeframe shorter than an hour or five minutes.
 export async function availableTfs(symbol) {
+  if (lighter.isLighter(symbol)) return null;
   const be = await backend();
   if (!be.tfs) return null;
   const have = be.tfs(symbol);
@@ -175,16 +186,17 @@ async function fetchJson(url) {
 // live: true (default) asks for the freshest view - delayed futures filled in, stocks continued
 // past the close with extended-hours prints and estimates, coins brought up to now from their exchange. live: false is exchange bars only, for
 // backtests and model training.
-export async function getBars(symbol, tf, { maxAge = 60000, adjusted = false, live = true } = {}) {
+export async function getBars(symbol, tf, { maxAge = 60000, adjusted = false, live = true, since } = {}) {
   symbol = symbol.toUpperCase();
-  const base = TF[tf].base, key = symbol + '|' + base + (live ? '' : '|x'), hit = cache.get(key);
+  if (lighter.isLighter(symbol)) { const own = lighterTf(tf); return deriveFrom(await lighter.bars(symbol, own, { maxAge, deep: true }), own, tf); }
+  const base = TF[tf].base, key = symbol + '|' + base + (live ? '' : '|x') + (since ? '|' + since : ''), hit = cache.get(key);
   const view = (b) => derive(adjusted ? adjust(b) : b, tf);
   if (hit && Date.now() - hit.at < maxAge) return view(hit.bars);
   let p = inflight.get(key);
   if (!p) {
     if (live) warm(symbol); // a coin's newest minutes come from its exchange (coins.js)
     p = backend().then((be) => be.bars(symbol, base, live))
-      .then((d) => (live ? freshen(wrap(d), TF[base].sec) : wrap(d)))
+      .then((d) => refine(wrap(d), TF[base].sec, undefined, since)).then((bars) => (live ? freshen(bars, TF[base].sec) : bars))
       .then((bars) => { cache.set(key, { at: Date.now(), bars }); return bars; })
       .finally(() => inflight.delete(key));
     inflight.set(key, p);
@@ -192,10 +204,27 @@ export async function getBars(symbol, tf, { maxAge = 60000, adjusted = false, li
   return view(await p);
 }
 
+// Lighter's markets come from its own API, on either kind of page (lighter.js). It has 4-hour bars of its own, which
+// reach four times as far back as ones made from the hourly bars it gives in one answer.
+const lighterTf = (tf) => (tf === '4h' ? '4h' : TF[tf].base);
+const deriveFrom = (b, have, tf) => (have === tf ? b : derive(b, tf));
+
 // Loads many symbols at one timeframe. Returns { bars: Map(symbol -> bars), errors }.
+// `stop()` true: whoever asked no longer wants them (only a source that has to be asked slowly looks at it).
 // With `limit` only the most recent bars are sent; those copies are cached apart from full history.
 const trimCache = new Map();
-export async function getBatch(symbols, tf, { limit = 0, onProgress, maxAge = 60000, live = false } = {}) {
+export async function getBatch(symbols, tf, { limit = 0, onProgress, maxAge = 60000, live = false, stop } = {}) {
+  const theirs = symbols.filter(lighter.isLighter);
+  if (theirs.length) {
+    const rest = symbols.filter((s) => !lighter.isLighter(s)), own = lighterTf(tf);
+    let a = 0, b = 0;
+    const tell = () => { if (onProgress) onProgress(a + b, symbols.length); };
+    tell();
+    const [x, y] = await Promise.all([
+      lighter.batch(theirs, own, { limit, live, maxAge, stop, onDone: () => { a++; tell(); } }),
+      rest.length ? getBatch(rest, tf, { limit, maxAge, live, onProgress: (d) => { b = d; tell(); } }) : { bars: new Map(), errors: {} }]);
+    return { bars: new Map([...[...x.bars].map(([s, v]) => [s, deriveFrom(v, own, tf)]), ...y.bars]), errors: { ...x.errors, ...y.errors } };
+  }
   const base = TF[tf].base, out = new Map(), errors = {}, need = [], now = Date.now(), lk = live ? '|live' : '';
   for (const s of symbols) {
     const full = cache.get(s + '|' + base + (live ? '' : '|x')), tr = limit ? trimCache.get(s + '|' + base + '|' + limit + lk) : null;
@@ -216,7 +245,7 @@ export async function getBatch(symbols, tf, { limit = 0, onProgress, maxAge = 60
     try {
       const j = await (await backend()).batch(chunk, base, limit, live);
       const got = await Promise.all(Object.entries(j.bars).map(async ([s, d]) => {
-        let bars = wrap(d);
+        let bars = await refine(wrap(d), TF[base].sec);
         // a coin's daily bars from before today (00:00 UTC): yesterday's real close, which today's
         // change is against, comes from its exchange. If it cannot be read the row still has a price.
         if (live && base === '1d' && bars.t.length && bars.t[bars.t.length - 1] + 86400 <= Date.now() / 1000) { bars = await freshen(bars, 86400); delete bars.gap; }
@@ -234,7 +263,10 @@ export async function getBatch(symbols, tf, { limit = 0, onProgress, maxAge = 60
   return { bars: out, errors };
 }
 
-export async function searchSymbols(q) { return (await backend()).search(q); }
+export async function searchSymbols(q) {
+  const [found, more] = await Promise.all([backend().then((be) => be.search(q)), lighter.search(q).catch(() => [])]);
+  return /^\s*lighter/i.test(q) ? [...more, ...found] : [...found, ...more];
+}
 // The shared page's screening files (web/js/screen.js), or null with a server (nothing is precomputed there).
 export async function screenFiles() { const be = await backend(); return be.screens ? be.screens() : null; }
 
@@ -264,7 +296,7 @@ export function sliceBars(bars, from) {
   if (from <= 0) return bars;
   const out = { symbol: bars.symbol, tf: bars.tf, meta: bars.meta, stale: bars.stale };
   if (bars.adjusted) out.adjusted = true;
-  if (bars.live) out.live = bars.live;
+  for (const k of ['live', 'filled', 'heard', 'fetched']) if (bars[k]) out[k] = bars[k];
   for (const k of ['t', 'o', 'h', 'l', 'c', 'v', 'a']) if (bars[k]) out[k] = bars[k].slice(from);
   return out;
 }

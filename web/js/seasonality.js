@@ -1,6 +1,7 @@
 // Seasonality: monthly return grid by year, per-month averages, and day-of-week returns.
 import { h, clear, bus, MON, fmtPct, fmtNum } from './util.js';
 import { getBars } from './data.js';
+import { priceNote } from './sim.js';
 import { api } from './api.js';
 import { median } from './markets.js';
 
@@ -69,12 +70,13 @@ async function draw() {
     h('tr', null, h('th', null, 'Years'), per.map((a) => h('td', { class: 'muted' }, String(a.length)))));
   const dow = Array.from({ length: 7 }, () => []), cut = b.t[n - 1] - years * 31557600;
   for (let i = 1; i < n; i++) if (b.t[i] >= cut) dow[new Date(b.t[i] * 1000).getUTCDay()].push((b.c[i] / b.c[i - 1] - 1) * 100);
+  const rough = priceNote(b, b.t.findIndex((t) => t >= cut));
   const names = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], days = names.map((nm, i) => [nm, dow[i]]).filter(([, a]) => a.length > 20);
   const dtbl = h('table', { class: 'heat', style: { maxWidth: '520px' } });
   dtbl.append(h('tr', null, h('th', null, ''), days.map(([nm]) => h('th', null, nm))),
     h('tr', null, h('th', null, 'Average %'), days.map(([, a]) => h('td', { style: heat(avg(a), 0.25) }, fmtNum(avg(a), 3)))),
     h('tr', null, h('th', null, 'Up days'), days.map(([, a]) => h('td', null, `${Math.round((a.filter((v) => v > 0).length / a.length) * 100)}%`))));
   box.append(h('p', { class: 'hint' }, `${b.meta.name || sym}. Month-over-month change in the closing price, ${firstY}–${lastY}. ${b.adjusted ? 'Dividends are included.' : 'Price only: this series carries no dividend adjustment.'} A dozen or two past years is a small sample: treat patterns here as weak evidence.`),
-    h('h4', null, 'By calendar month'), sum, h('h4', null, 'By day of the week'), dtbl, h('h4', null, 'Every month'), tbl,
+    h('p', { class: 'dn', hidden: !rough }, rough), h('h4', null, 'By calendar month'), sum, h('h4', null, 'By day of the week'), dtbl, h('h4', null, 'Every month'), tbl,
     h('div', { class: 'row', style: { marginTop: '12px' } }, h('button', { onclick: () => api.openChart(sym, '1mo') }, 'Open monthly chart')));
 }

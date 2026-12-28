@@ -21,6 +21,7 @@ import http.client
 import io
 import json
 import os
+import re
 import ssl
 import sys
 import threading
@@ -35,6 +36,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
 import metrics as M
+import official
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ROOT, "web")
@@ -66,12 +68,20 @@ HL_INFO = "https://api.hyperliquid.xyz/info"
 # ten minutes from the proxy beat showing the ten-minute-old price by 4x or more on a week of
 # 1-minute bars (measured 2026-11-15; median / 90th-percentile error of the projection, in bp):
 #   NQ 0.8 / 2.3   ES 0.6 / 1.6   gold 1.5 / 3.9   silver 1.7 / 4.6   crude 1.8 / 4.9   Brent 2.9 / 7.6
-# Left out because the proxy did not help: YM, RTY, HG, NG, PL, PA, HO, 6E, NKD.
+# Left out because the proxy did not help: HG, NG, PL, PA, HO, 6E, NKD.
+# The Russell and Dow have no live market on Hyperliquid. Their funds IWM and DIA do as well while they
+# print, 04:00 to 20:00 New York time ("yh:" is Yahoo's undelayed series of a fund, pre-market and
+# after-hours prints included; see fund_minutes). Same test, measured 2026-12-27 (median / 90th pct, bp):
+#   RTY 0.5 / 2.2 (the old price: 4.1 / 12.6)   YM 0.6 / 2.4 (4.0 / 12.1)
+# CME's bitcoin and ether futures follow Hyperliquid's main BTC and ETH markets: 4.2x and 4.1x better.
 LIVE_PROXY = {
     "NQ=F": "xyz:XYZ100", "MNQ=F": "xyz:XYZ100",
     "ES=F": "xyz:SP500", "MES=F": "xyz:SP500",
+    "RTY=F": "yh:IWM", "M2K=F": "yh:IWM",
+    "YM=F": "yh:DIA", "MYM=F": "yh:DIA",
     "GC=F": "xyz:GOLD", "SI=F": "xyz:SILVER",
     "CL=F": "xyz:CL", "BZ=F": "xyz:BRENTOIL",
+    "BTC=F": "BTC", "ETH=F": "ETH",
 }
 # Stock or ETF -> the Hyperliquid perpetual on the same thing, used only outside regular hours and
 # only to fill stretches with no exchange print (overnight, weekends, thin pre-markets). Kept where,
@@ -272,6 +282,29 @@ EARLY_HALT_FUTURES = ("ES", "NQ", "YM", "RTY", "MES", "MNQ", "MYM", "M2K", "NKD"
                       "6A", "6B", "6C", "6E", "6J", "6M", "6N", "6S")                    # currencies
 
 
+# CME's coin futures do not stop for the night or for most of the weekend: the provider has bars for them
+# from 17:00 to 18:00 every day, on Friday evening and on Sunday from midnight on (seen each week of
+# December 2026; none on a Saturday). A weekend's trades have Monday's trade date (see trade_day).
+COIN_FUTURES = ("BTC", "MBT", "ETH", "MET", "SOL", "XRP")
+
+
+def coin_future(symbol: str) -> bool:
+    return symbol.endswith("=F") and symbol[:-2].upper() in COIN_FUTURES
+
+
+def trade_day(w: float) -> int:
+    """The trade date (its midnight, as bars are timed) of a future's trade at wall-clock time w: it begins
+    at 18:00 the evening before, and what trades on a weekend belongs to Monday."""
+    n = int(w + 6 * 3600) // 86400
+    wd = (n + 3) % 7  # Monday = 0 (1970-01-01 was a Thursday)
+    return (n + (7 - wd if wd >= 5 else 0)) * 86400
+
+
+def trade_day_start(t: int) -> int:
+    """When the trade date of the daily bar at t begins: 18:00 the evening before, for a Monday on Friday."""
+    return t - (54 if (t // 86400 + 3) % 7 == 0 else 6) * 3600
+
+
 def futures_halt(symbol: str, d: date):
     """The minute of New York day d from which a holiday shuts this future until 18:00, else None."""
     name = us_holiday(d)
@@ -312,19 +345,20 @@ def session_open(symbol: str, now: datetime | None = None, lag: int = LAG_MIN) -
         m = loc.hour * 60 + loc.minute
         return loc.weekday() < 5 and (w[1] - 5 if lag else w[1]) <= m <= w[2] + lag
     wd, mins = now.weekday(), now.hour * 60 + now.minute  # Monday = 0
-    if symbol.endswith("=F"):  # futures: Sunday 18:00 to Friday 17:00 ET, shut 17:00-18:00 daily
-        if wd == 5:
+    if symbol.endswith("=F"):  # futures: Sunday 18:00 to Friday 17:00 ET, shut 17:00-18:00 daily (coin futures: neither)
+        coin, evening, day = coin_future(symbol), mins >= 18 * 60, now.date()
+        if wd == 5:  # (a coin future's feed ends with Friday: its last minutes are still arriving)
+            return coin and mins < lag and futures_halt(symbol, day - timedelta(days=1)) != 0
+        if wd == 6 and not (evening or coin):
             return False
-        if wd == 6:
-            return mins >= 18 * 60 and futures_halt(symbol, now.date() + timedelta(days=1)) != 0
-        halt = futures_halt(symbol, now.date())
+        if (wd == 6 or evening) and futures_halt(symbol, day + timedelta(days=1)) == 0:
+            return False  # no evening session into a day the exchange is shut
+        halt = futures_halt(symbol, day)
         if halt is not None and (halt + lag if halt else 0) <= mins < 18 * 60:
             return False  # a holiday: shut, or halted early, until the evening
-        if mins >= 18 * 60 and futures_halt(symbol, now.date() + timedelta(days=1)) == 0:
-            return False  # no evening session into a day the exchange is shut
         if wd == 4:
-            return mins < 17 * 60 + lag
-        return not (17 * 60 + lag <= mins < 18 * 60)
+            return halt != 0 if coin else mins < 17 * 60 + lag
+        return coin or wd == 6 or not (17 * 60 + lag <= mins < 18 * 60)
     if symbol.endswith("=X"):  # currencies: Sunday 17:00 to Friday 17:00 ET
         if wd == 5:
             return False
@@ -348,10 +382,17 @@ def extended_hours(now: datetime | None = None) -> bool:
     return 4 * 60 <= now.hour * 60 + now.minute < (17 * 60 if us_early_close(d) else 20 * 60)
 
 
+def unknown_hours(symbol: str, tz: str | None) -> bool:
+    """A stock market abroad that is not in WORLD_SESSIONS: New York's clock does not tell whether it trades."""
+    return bool(tz) and not tz.startswith("America/") and not (world_session(symbol) or symbol.endswith(("=F", "=X")) or _is_crypto(symbol) or hl_coin(symbol))
+
+
 def _ttl(symbol: str, tf: str) -> float:
     if tf == "x1m":
         return 12.0 if extended_hours() else 600.0
-    if session_open(symbol):
+    held = _mem.get((symbol, tf))
+    tz = held and held[1].get("meta", {}).get("tz")
+    if session_open(symbol) or (unknown_hours(symbol, tz) and datetime.now(ZoneInfo(tz)).weekday() < 5):
         return 60.0 if tf == "1d" else 12.0
     return 1800.0
 
@@ -472,16 +513,218 @@ def _fetch_yahoo(symbol: str, tf: str, rng: str | None = None) -> dict:
         if not isinstance(doc, dict) or "chart" not in doc:
             raise RuntimeError(f"HTTP {e.code} from data provider")
     if ext:
-        data = parse_chart(doc, symbol, "1m")
+        data = drop_bad_prints(parse_chart(doc, symbol, "1m"))
         data["tf"] = "x1m"
         return data
     try:
-        return parse_chart(doc, symbol, tf)
+        data = parse_chart(doc, symbol, tf)
     except RuntimeError as e:
         # recently listed symbols reject the full hourly window; ask for a little less
         if rng == "730d" and "730 days" in str(e):
             return parse_chart(_http_json(url.replace("range=730d", "range=1y")), symbol, tf)
         raise
+    if tf == "1d" and symbol.endswith("=F"):
+        try:
+            prev = own_close(symbol, doc["chart"]["result"][0].get("meta") or {}, data)
+        except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+            prev = None  # an answer that makes no sense: the change is then against the bar before, as ever
+        if prev:
+            data["meta"]["prev"] = prev
+    blank = blank_days(doc, data) if tf == "1d" else []
+    if blank:
+        try:
+            fill_blank_days(data, blank, _fetch_yahoo(symbol, "1h", "5d"))
+        except Exception:
+            pass  # the series as the provider gave it
+    return data
+
+
+# ── what a future's one-day change is measured against ──
+# A continuous future goes from one contract to the next every month or quarter, and on that day its
+# series sets the new contract's bar beside the old one's close. Natural gas showed -13.2% on
+# 2026-12-28: 4.3% was the fall, the rest the step from January gas to February's. The contract has a
+# daily series of its own, whose previous close is the one to measure the newest bar against.
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+MONTH_CODES = "FGHJKMNQUVXZ"
+CONTRACT_WAIT = 2.5     # seconds a future's own bars wait for the answer; one that takes longer is there for the next read
+CONTRACT_KEEP = (3600.0, 900.0)  # an answer holds for the bar it was given for, asked again this much later (the close may be corrected); shorter when no contract had that bar
+CONTRACT_PAUSE = 300.0  # nobody is asked about any contract for this long after a refusal, or three failures in a row
+_contracts: dict[str, str] = {}  # NG=F -> NGG27.NYM, the contract its newest bar belonged to when last read
+_own_closes: dict[str, tuple] = {}  # NG=F -> (its newest bar, that bar's open, ask again from, what its contract closed at the session before)
+_lookups = {"until": 0.0, "failed": 0, "refused": 0}  # paused until; failures in a row; refusals so far (tools/snapshot.py counts them)
+_contract_pool = ThreadPoolExecutor(max_workers=6)  # its jobs only ask the provider, and wait on no other job
+
+
+def _contract_days(symbol: str, name: str) -> dict | None:
+    """The contract's newest days, dated as the continuous series is; None if the provider knows no such
+    contract. Raises when it refuses or does not answer, and then nobody asks again for a while."""
+    if time.time() < _lookups["until"]:
+        raise RuntimeError("contract lookups are paused")
+    try:
+        doc = _http_json("https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(name, safe="") + "?interval=1d&range=5d&includePrePost=false")
+    except Exception as e:
+        code = getattr(e, "code", 0)
+        if code == 404 or (400 <= code < 500 and code != 429 and isinstance(getattr(e, "doc", None), dict)):
+            _lookups["failed"] = 0
+            return None  # that is an answer
+        _lookups["failed"] += 1
+        _lookups["refused"] += code == 429
+        if code == 429 or _lookups["failed"] >= 3:
+            _lookups["until"] = time.time() + CONTRACT_PAUSE
+        raise
+    _lookups["failed"] = 0
+    try:
+        return parse_chart(doc, symbol, "1d")
+    except Exception:
+        return None
+
+
+def contract_names(symbol: str, meta: dict, day: int) -> list:
+    """The contracts it can stand on, the likeliest first: the one its name states ('Natural Gas Feb 27'), then the nearest months."""
+    exch, d = meta.get("exchangeName") or "", datetime.fromtimestamp(day, ZoneInfo("UTC"))
+    if not exch:
+        return []
+    months = [(d.month - 1 + k) % 12 + 12 * (d.year + (d.month - 1 + k) // 12) for k in range(7)]
+    m = re.search(r"\b(" + "|".join(MONTHS) + r")[a-z]*[ -](?:20)?(\d\d)\b", meta.get("shortName") or "")
+    named = [MONTHS.index(m[1]) + 12 * (2000 + int(m[2]))] if m else []
+    return [f"{symbol[:-2]}{MONTH_CODES[x % 12]}{x // 12 % 100:02d}.{exch}" for x in [*named, *(x for x in months if x not in named)]]
+
+
+def _find_own_close(symbol: str, names: list, t: int, o: float, before: int) -> None:
+    """Asks for one contract after another until one has the bar (t, o), and keeps what it closed at on `before`."""
+    k = _own_closes.get(symbol)
+    if k and k[0] == t and abs(k[1] / o - 1) < 1e-6 and time.time() < k[2]:
+        return  # answered while this one waited for its turn
+    for name in names:
+        own = _contract_days(symbol, name)
+        if own and own["t"][-1] == t and abs(own["o"][-1] / o - 1) < 1e-6:
+            _contracts[symbol] = name
+            _own_closes[symbol] = (t, o, time.time() + CONTRACT_KEEP[0], dict(zip(own["t"], own["c"])).get(before))
+            return
+    _own_closes[symbol] = (t, o, time.time() + CONTRACT_KEEP[1], None)
+
+
+def own_close(symbol: str, meta: dict, d: dict) -> dict | None:
+    """{"t": the newest bar, "c": what its contract closed at the session before}, when that is not the
+    close the series has there. An extra: whatever goes wrong with it, the bars are on their way within CONTRACT_WAIT."""
+    if len(d["t"]) < 2:
+        return None
+    t, o, before = d["t"][-1], d["o"][-1], d["t"][-2]
+    def kept():  # what is known of this very bar (another contract's would open elsewhere)
+        k = _own_closes.get(symbol)
+        return k if k and k[0] == t and abs(k[1] / o - 1) < 1e-6 else None
+    if not (kept() and time.time() < kept()[2]) and time.time() >= _lookups["until"]:
+        names, last = contract_names(symbol, meta, t), _contracts.get(symbol)
+        job = _contract_pool.submit(_find_own_close, symbol, [last, *(n for n in names if n != last)] if last else names, t, o, before)
+        try:
+            job.result(CONTRACT_WAIT)
+        except Exception:
+            pass  # refused, failed or slow: what was known before stands
+    c = kept()[3] if kept() else None
+    return {"t": t, "c": c} if c and abs(c / d["c"][-2] - 1) > 1e-4 else None
+
+
+def blank_days(doc: dict, d: dict) -> list:
+    """
+    Days a coin or currency traded that its daily series leaves out just before the newest bar. For
+    a while after midnight the provider lists the day that has just ended without a price, and puts
+    that day's open, high and low on the new day's bar (seen from 2026-12-28 00:00 UTC on): the
+    one-day change would be against the close of two days ago.
+    """
+    T, kind = d["t"], d["meta"]["type"]
+    if len(T) < 2 or kind not in ("CRYPTOCURRENCY", "CURRENCY"):
+        return []
+    if kind == "CRYPTOCURRENCY":  # these trade every day
+        gap = range(T[-2] + 86400, T[-1], 86400)
+        return list(gap) if len(gap) <= 3 else []
+    res, tz = doc["chart"]["result"][0], ZoneInfo(d["meta"]["tz"])
+    rows = list(zip(res["timestamp"], res["indicators"]["quote"][0]["close"]))[-6:]
+    days = {calendar.timegm(datetime.fromtimestamp(t, tz).date().timetuple()) for t, c in rows if c is None}
+    return sorted(x for x in days if T[-2] < x < T[-1])
+
+
+def fill_blank_days(d: dict, days: list, hourly: dict) -> None:
+    """Those days, and the newest one, from the hourly bars, in place. All of them or nothing. Named in
+    meta.rebuilt: the last hour's close is not to the cent the one the provider will give the day."""
+    by: dict[int, list] = {}
+    for i, t in enumerate(hourly["t"]):
+        by.setdefault(t // 86400 * 86400, []).append(i)
+    if not all(x in by for x in [*days, d["t"][-1]]):
+        return
+    if d["meta"]["type"] == "CRYPTOCURRENCY" and any(hourly["t"][by[x][-1]] < x + 23 * 3600 for x in days):
+        return  # the day's last hour is not there: no close to give it
+    d["meta"]["rebuilt"] = list(days)
+    for x in [*days, d["t"][-1]]:
+        ix, end = by[x], x == d["t"][-1]
+        c = d["c"][-1] if end else hourly["c"][ix[-1]]
+        bar = {"t": x, "o": hourly["o"][ix[0]], "h": max(c, *(hourly["h"][i] for i in ix)), "l": min(c, *(hourly["l"][i] for i in ix)), "c": c, "a": c, "v": d["v"][-1]}
+        for k in ("t", "o", "h", "l", "c", "v", "a"):
+            if k in d:
+                if end:
+                    d[k][-1] = bar[k]
+                else:
+                    d[k].insert(-1, bar[k])
+
+
+# How far a pre-market or after-hours print must stand from the prints around it to be left out:
+# at least this share of the price (more where there are few prints to judge by), and this many
+# times what those prints differ among themselves.
+BAD_PRINT, BAD_PRINT_THIN, BAD_PRINT_NOISE = 0.008, 0.02, 8.0
+PRINTS_NEAR, PRINTS_SPAN = 5, 3600  # judged by up to five minutes on each side, an hour away at most
+
+
+def _median(xs: list) -> float:
+    a, n = sorted(xs), len(xs)
+    return a[n // 2] if n % 2 else (a[n // 2 - 1] + a[n // 2]) / 2
+
+
+def _borne_out(c: float, held: float, level: float, tol: float) -> bool:
+    """Does a print at c agree with the one just before it that one stood away from the level: the same price,
+    or nearer to each other than to the level, so off to the same side (a jump does not land on one price)?"""
+    gap = abs(c / held - 1)
+    return gap <= tol or (abs(held / level - 1) > tol and gap < abs(c / level - 1))
+
+
+def drop_bad_prints(d: dict) -> dict:
+    """
+    One-minute bars with the pre-market and after-hours prints that were not the market's price left
+    out. The feed passes on trades reported late or at an average: on 2026-12-18 at 17:03 SPY "closed"
+    4.9% lower for one minute, between minutes that agree to 0.02%. Measured on 73,000 such minutes of
+    55 stocks and funds, about one in 900 is like that; one would be the price on every chart and row
+    until the next print, and could set off an alert.
+
+    A minute is left out when its close is outside everything the minutes before it and the minutes
+    after it say (a real jump agrees with those after it); an open, high or low like that is cut back
+    to the rest of the bar. The newest minute has none after it: one far from those before waits for
+    the next print, unless the print before it had already gone the same way (the page holds pushed
+    prints to the same rule: stream.js, borneOut). An evening's last print that jumped alone is held
+    until the next morning's prints say which it was. Regular hours are not touched.
+    """
+    T, O, H, L, C, V = (d[x] for x in "tohlcv")
+    regular = _regular_fn(d["symbol"])
+    out: dict[str, list] = {x: [] for x in "tohlcv"}
+    for i, t in enumerate(T):
+        o, h, l, c = O[i], H[i], L[i], C[i]
+        if not regular(t):
+            before = [C[j] for j in range(max(0, i - PRINTS_NEAR), i) if t - T[j] <= PRINTS_SPAN]
+            after = [C[j] for j in range(i + 1, min(len(T), i + 1 + PRINTS_NEAR)) if T[j] - t <= PRINTS_SPAN]
+            thin = len(before) + len(after) < PRINTS_NEAR
+            if before and not after:
+                after = C[i + 1:i + 1 + PRINTS_NEAR]  # an evening's last print: the next morning's
+            if before or after:
+                sides = [(_median(x), x) for x in (before, after) if x]
+                noise = _median([abs(x / m - 1) for m, xs in sides for x in xs])
+                tol = max(BAD_PRINT_THIN if thin else BAD_PRINT, BAD_PRINT_NOISE * noise)
+                top, low = max(m for m, _ in sides) * (1 + tol), min(m for m, _ in sides) * (1 - tol)
+                if not low <= c <= top and (after or not _borne_out(c, before[-1], _median(before), tol)):
+                    continue
+                if low <= c <= top:
+                    o = o if low <= o <= top else c
+                    h = max(o, c) if h > top else h
+                    l = min(o, c) if l < low else l
+        for x, v in zip("tohlcv", (t, o, max(h, o, c), min(l, o, c), c, V[i])):
+            out[x].append(v)
+    return {**d, **out}
 
 
 def parse_chart(doc: dict, symbol: str, tf: str) -> dict:
@@ -530,14 +773,14 @@ def parse_chart(doc: dict, symbol: str, tf: str) -> dict:
         if daily:
             # A futures trade date starts at 18:00 the evening before, and the provider stamps the
             # live session with the current time: Sunday 18:20 belongs to Monday's bar.
-            d = datetime.fromtimestamp(t + (6 * 3600 if symbol.endswith("=F") else 0), tz).date()
-            lt = calendar.timegm(d.timetuple())
+            lt = calendar.timegm(datetime.fromtimestamp(t, tz).timetuple())
+            lt = trade_day(lt) if symbol.endswith("=F") else lt // 86400 * 86400
         else:
-            day = t // 86400
-            off = off_cache.get(day)
+            hour = t // 3600  # (a clock change happens inside a UTC day, and coin futures trade through it)
+            off = off_cache.get(hour)
             if off is None:
                 off = int(datetime.fromtimestamp(t, tz).utcoffset().total_seconds())
-                off_cache[day] = off
+                off_cache[hour] = off
             lt = t + off
         # The provider's last intraday row is often not a bar but a snapshot of the latest price:
         #   - stamped inside the bar that is still forming  -> fold it into that bar
@@ -594,6 +837,8 @@ def parse_chart(doc: dict, symbol: str, tf: str) -> dict:
             "tz": tzname,
             # when the provider last saw a trade (true UTC seconds): lets the app say how old the data is
             "asof": meta.get("regularMarketTime"),
+            "last": _round(meta["regularMarketPrice"]) if meta.get("regularMarketPrice") else None,  # and its price (official_close)
+            "vol": meta.get("regularMarketVolume"),  # what that day has traded so far (put_right)
         },
         "fetched": int(time.time()),
     }
@@ -682,10 +927,25 @@ def _hl_once(key: str, ask):
         raise
 
 
+def fund_minutes(m1: dict, start_s: int) -> list:
+    """A fund's own 1-minute bars from start_s on as (utc, o, h, l, c), like a live market's candles."""
+    wall, out = _wall_fn(m1["meta"].get("tz")), []
+    for i in range(len(m1["t"]) - 1, -1, -1):
+        w = m1["t"][i]
+        u = 2 * w - wall(w)       # by the offset at about that time ...
+        u += w - wall(u)          # ... and by the one at that very time
+        if u < start_s:
+            break
+        out.append((u, m1["o"][i], m1["h"][i], m1["l"][i], m1["c"][i]))
+    return out[::-1]
+
+
 def proxy_minutes(coin: str, start_s: int) -> list:
     """1-minute candles of a live market from start_s to now as (utc, o, h, l, c).
     The history is kept and only its last few minutes are re-fetched (at most every 3 s). Requests
     for the same market wait for one another: QQQ, NQ and MNQ need one download, not three."""
+    if coin.startswith("yh:"):  # a fund's own prints, kept and refreshed like any other series
+        return fund_minutes(get_bars(coin[3:], "x1m"), start_s)
     _proxy_asked[coin] = time.time()
     with _proxy_lock(coin):
         try:
@@ -782,18 +1042,18 @@ def live_anchor(data: dict, tf: str) -> tuple[int, int] | None:
     """(index of the last bar the exchange really traded, wall-clock time its close refers to)."""
     T, V = data["t"], data["v"]
     k = len(T) - 1
-    while k >= 0 and not V[k]:
-        k -= 1  # zero-volume rows after the last trade are the old price restated, not trades
+    while k >= 0 and not V[k] and (k == 0 or data["o"][k] == data["c"][k] == data["c"][k - 1]):
+        k -= 1  # zero-volume rows after the last trade are the old price restated, not trades (a session's first row traded, volume 0 or not)
     if k < 0:
         return None
     asof = data["meta"].get("asof")
     asof_w = _wall_fn(data["meta"].get("tz"))(asof) if asof else None
     if tf == "1d":
-        session_close = T[k] + 17 * 3600  # the trade date settles at 17:00
-        live = asof_w is not None and T[k] - 6 * 3600 <= asof_w < session_close
+        session_close = T[k] + (18 if coin_future(data["symbol"]) else 17) * 3600  # the trade date settles at 17:00
+        live = asof_w is not None and trade_day_start(T[k]) <= asof_w < session_close
         return k, (asof_w if live else session_close)
     end = T[k] + INTERVAL_SEC[tf]
-    return k, (min(end, asof_w) if asof_w is not None and asof_w > T[k] else end)
+    return k, (min(end, asof_w) if asof_w is not None and asof_w >= T[k] else end)
 
 
 def anchor_from_1m(m1: dict) -> tuple[int, float] | None:
@@ -829,7 +1089,7 @@ def fresh_anchor(anchor, data: dict, k: int, own: int, tf: str):
     reported. A current copy's last complete minute ends under a minute before that print."""
     if not anchor:
         return None
-    start = data["t"][k] - 6 * 3600 if tf == "1d" else data["t"][k]  # where bar k begins (a trade date begins at 18:00)
+    start = trade_day_start(data["t"][k]) if tf == "1d" else data["t"][k]  # where bar k begins
     floor = max(start, own - ANCHOR_SLACK) if data["meta"].get("asof") else start
     return anchor if anchor[0] >= floor else None
 
@@ -864,7 +1124,7 @@ def _merge_minutes(data: dict, k: int, mins: list, tf: str, origin: int | None =
     for (wt, o, h, l, c, v, est) in mins:
         o, h, l, c = (_round(x) for x in (o, h, l, c))
         g = origin if origin is not None and wt >= origin and not (regular and regular(wt)) else T[k]
-        b = ((wt + 6 * 3600) // 86400) * 86400 if daily else g + ((wt - g) // interval) * interval
+        b = trade_day(wt) if daily else g + ((wt - g) // interval) * interval
         if b <= T[-1]:
             H[-1], L[-1], C[-1] = max(H[-1], h, c), min(L[-1], l, c), c
             V[-1] += v
@@ -914,7 +1174,7 @@ def splice_live(data: dict, minutes: list, symbol: str, tf: str, coin: str, now:
     if i < 0 or anchor - 1 - pm[i][0] > 180 or not pm[i][4]:
         return data  # the proxy has no candle at the anchor: nothing to scale from
     ratio = price / pm[i][4]
-    start = data["t"][k] - 6 * 3600 if tf == "1d" else data["t"][k]  # nothing from before bar k may fold into it
+    start = trade_day_start(data["t"][k]) if tf == "1d" else data["t"][k]  # nothing from before bar k may fold into it
     mins = [(wt, ratio * o, ratio * h, ratio * l, ratio * c, 0, True) for (wt, o, h, l, c, u) in pm[i + 1:]
             if wt >= start and session_open(symbol, datetime.fromtimestamp(u, ET), lag=0)]
     (T, O, H, L, C, V), partial, added, runs = _merge_minutes(data, k, mins, tf)
@@ -930,6 +1190,16 @@ def splice_live(data: dict, minutes: list, symbol: str, tf: str, coin: str, now:
     return out
 
 
+def bridge(mins: list, first: int, start: int, end: int, q: float) -> None:
+    """mins[first:], estimated between two real prints (`start` to `end`) at the scale of the earlier one.
+    By the later one that scale has changed by a factor `q`: bring them there in a straight line, in place."""
+    f = lambda t: 1 + (q - 1) * min(1.0, (t - start) / (end - start))
+    for i in range(first, len(mins)):
+        t, o, h, l, c, v, est = mins[i]
+        o, c, mid = o * f(t), c * f(t + 60), f(t + 30)
+        mins[i] = (t, o, max(h * mid, o, c), min(l * mid, o, c), c, v, est)
+
+
 def stock_minutes(rth_end: int, rth_close: float, ext: list, proxy: list, now_wall: int, min_gap: int = 120):
     """
     The 1-minute path of a stock after its regular close, up to now.
@@ -937,19 +1207,24 @@ def stock_minutes(rth_end: int, rth_close: float, ext: list, proxy: list, now_wa
     Where the exchange printed outside regular hours (`ext`: (wall, o, h, l, c, v)) that print is
     used as it is. Where it did not - overnight, weekends, a thin pre-market - the minute is
     projected from the live proxy (`proxy`: (wall, o, h, l, c)), scaled to the most recent real
-    print before it, so each real print re-anchors the estimate. A minute is only estimated once
-    `min_gap` seconds have passed without a print.
+    print before it, so each real print re-anchors the estimate; and the minutes that lead up to
+    that print are brought to it (bridge), or it would look like a move of the price. A minute is
+    only estimated once `min_gap` seconds have passed without a print.
     Returns (minutes as (wall, o, h, l, c, v, is_estimate), end time of the last real print).
     """
     real = {r[0]: r for r in ext if r[0] >= rth_end}
     pmap = {r[0]: r for r in proxy}
-    out, last_t, last_p, ratio = [], rth_end, rth_close, None
+    out, last_t, last_p, ratio, run = [], rth_end, rth_close, None, 0  # run: where the estimates since the last print begin
     m, end = rth_end, (int(now_wall) // 60) * 60
     while m <= end:
         r = real.get(m)
         if r:
+            if len(out) > run:
+                a = pmap[m][1] if m in pmap else next((pmap[m - b][4] for b in (60, 120, 180) if m - b in pmap), 0)
+                if a and r[1]:
+                    bridge(out, run, last_t, m, r[1] / (ratio * a))
             out.append((m, r[1], r[2], r[3], r[4], r[5], False))
-            last_t, last_p, ratio = m + 60, r[4], None
+            last_t, last_p, ratio, run = m + 60, r[4], None, len(out)
         elif pmap and m - last_t >= min_gap - 60 and m in pmap:
             if ratio is None:
                 ratio = False
@@ -963,6 +1238,14 @@ def stock_minutes(rth_end: int, rth_close: float, ext: list, proxy: list, now_wa
                 out.append((m, ratio * p[1], ratio * p[2], ratio * p[3], ratio * p[4], 0, True))
         m += 60
     return out, last_t
+
+
+def official_close(data: dict) -> float:
+    """The close of a stock's newest session, for a series that ends with it. The last intraday bar misses the
+    official one, which the provider states beside the bars, by 1.5 bp in the median and by up to 0.7% on
+    the short day of 2026-12-24, each timeframe by another amount. (Far apart: a split, or another unit.)"""
+    c, last = data["c"][-1], data["meta"].get("last")
+    return last if data["tf"] != "1d" and last and abs(last / c - 1) < 0.05 else c
 
 
 def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, now: float) -> dict:
@@ -981,17 +1264,19 @@ def splice_ext(data: dict, ext: dict, proxy: list, tf: str, coin: str | None, no
     rth_end = session_end(data["symbol"], T[k], tf)
     rows = [r for r in zip(ext["t"], ext["o"], ext["h"], ext["l"], ext["c"], ext["v"]) if r[0] >= rth_end]
     pw = [(wall(u), o, h, l, c) for (u, o, h, l, c) in proxy]
-    mins, last_real = stock_minutes(rth_end, data["c"][k], rows, pw, wall(now))
+    close = official_close(data)
+    mins, printed = stock_minutes(rth_end, close, rows, pw, wall(now))
     if not mins:
         return data
-    last_real = min(last_real, wall(now))  # a print in the minute still forming ends "now"
+    last_real = min(printed, wall(now))  # a print in the minute still forming ends "now"
     live = {"kind": "ext", "src": coin if any(m[6] for m in mins) else None, "anchor": last_real, "anchorAge": int(wall(now) - last_real),
-            "asof": int(now), "price": _round(mins[-1][4]), "base": data["c"][k], "isEst": bool(mins[-1][6]), "partial": False,
+            "asof": int(now), "price": _round(mins[-1][4]), "base": close, "isEst": bool(mins[-1][6]), "partial": False,
             "read": int(ext.get("fetched") or now)}  # when the prints were read: the page re-applies a pushed print newer than that
-    if mins[-1][6]:  # the scale of the newest estimate, so the page can move it with each live trade
-        p = next((r for r in reversed(pw) if r[0] == mins[-1][0]), None)
-        if p and p[4]:
-            live["ratio"] = round(mins[-1][4] / p[4], 6)
+    # the scale of the newest estimate, or the one the newest print sets (as in stock_minutes), so the page can go
+    # on from it with each live trade
+    p = next((r for r in reversed(pw) if (r[0] == mins[-1][0] if mins[-1][6] else printed - 180 <= r[0] < printed)), None)
+    if p and p[4]:
+        live["src"], live["ratio"] = coin, round(mins[-1][4] / p[4], 6)
     out = dict(data)
     if daily:
         out["live"] = {**live, "from": None, "bars": 0, "est": []}
@@ -1047,9 +1332,26 @@ def _add_live(data: dict) -> dict:
             start = to_utc(anchor[0] if anchor else found[1]) - 300
             if now - start > MAX_PROXY_MINUTES * 60:
                 return data
-            return splice_live(data, proxy_minutes(coin, start), symbol, tf, coin, now, anchor)
-        if data["meta"].get("type") in STOCK_TYPES and tf in ("1m", "5m", "15m", "30m", "1h", "1d") and data["t"] and not session_open(symbol, lag=0):
-            ext = get_bars(symbol, "x1m")
+            minutes = proxy_minutes(coin, start)
+            if coin.startswith("yh:") and session_open(symbol, lag=0) and not (minutes and now - minutes[-1][0] < 6 * 3600):
+                return data  # it trades again and its fund does not yet (Sunday evening): Friday's last print says nothing about now
+            out = splice_live(data, minutes, symbol, tf, coin, now, anchor)
+            if out is not data and coin.startswith("yh:"):  # as new as the fund's prints: the page moves it on from there
+                out["live"]["asof"] = min(out["live"]["asof"], int(get_bars(coin[3:], "x1m").get("fetched") or now))
+            return out
+        # (abroad nothing prints outside the session but its own closing auction)
+        if data["meta"].get("type") in STOCK_TYPES and data["meta"].get("tz") == "America/New_York" and tf in ("1m", "5m", "15m", "30m", "1h", "1d") and data["t"] and (not session_open(symbol, lag=0)
+                or (symbol not in STOCK_PROXY and wall(data["meta"].get("asof") or now) // 86400 < wall(now) // 86400)):  # (open, but it has not traded yet: the pre-market's last print stands)
+            ext, end = get_bars(symbol, "x1m"), session_end(symbol, data["t"][-1], tf)
+            def apart():  # the session's last minute in both, a split apart: one copy is from before it was worked into the history (a crash moves neither)
+                last = [c for t, c in zip(ext["t"], ext["c"]) if end - 3600 <= t < end][-1:]
+                return bool(last) and not 1 / 1.34 < last[0] / official_close(data) < 1.34
+            if apart():
+                if now - data.get("fetched", 0) > 60:
+                    _mem[(symbol, tf)] = (0.0, data)  # held for half an hour outside the session: due now
+                    data = get_bars(symbol, tf)
+                if apart():
+                    return data
             coin, proxy = STOCK_PROXY.get(symbol), []
             if coin:
                 end = session_end(symbol, data["t"][-1], tf)
@@ -1170,13 +1472,60 @@ def _disk_path(symbol: str, tf: str) -> str:
 STALE_RETRY = 20.0  # seconds before the provider is asked again after a failed read
 
 
-def _keep(hit: tuple, ttl: float) -> float:
+def _keep(hit: tuple, ttl: float, symbol: str, tf: str, now: float | None = None) -> float:
     """Seconds a held series answers for: the ttl, but a last good copy served after a failed read
-    only until the retry. Kept apart from the ttl, which jumps from 12 s to 1800 s when a session ends."""
-    return STALE_RETRY if hit[1].get("stale") else ttl
+    only until the retry. Kept apart from the ttl, which jumps from 12 s to 1800 s when a session ends:
+    a copy read before a session opened or shut says nothing about what came of it, and in the first
+    minutes of one the daily bars come without today's, so these are asked for again soon."""
+    if hit[1].get("stale"):
+        return STALE_RETRY
+    if tf == "x1m" or _is_crypto(symbol) or hl_coin(symbol):
+        return ttl
+    now = time.time() if now is None else now
+    was, at = datetime.fromtimestamp(hit[0], ET), datetime.fromtimestamp(now, ET)
+    if any(session_open(symbol, was, lag) != session_open(symbol, at, lag) for lag in (0, LAG_MIN)):
+        return 0.0
+    if tf == "1d" and session_open(symbol, at, 0) and not session_open(symbol, at - timedelta(minutes=LAG_MIN + 5), 0):
+        t = hit[1].get("t")
+        if t and not symbol.endswith("=F") and t[-1] // 86400 < _wall_fn(hit[1]["meta"].get("tz"))(now) // 86400:
+            return min(ttl, 5.0)
+    return ttl
 
 
-def get_bars(symbol: str, tf: str) -> dict:
+def put_right(data: dict, beside) -> dict:
+    """An intraday series, just read, with the provider's faults in it put right in place (official.py): a stock's or
+    fund's against its official days, a US index's on short days. `beside(tf)`: another series of the same symbol, or None."""
+    symbol, meta, stock = data["symbol"], data["meta"], data["meta"].get("type") in STOCK_TYPES
+    if data["tf"] not in official.SEC or not data["t"] or not (stock or symbol.startswith("^")):
+        return data
+    close = lambda t: day_close_sec(t, symbol)
+    if meta.get("tz") == "America/New_York":
+        official.end_short_days(data, close)
+    if stock:
+        wall, beside = _wall_fn(meta.get("tz")), lru_cache(None)(beside)
+        daily = beside("1d")
+        days = official.official(daily, wall(daily["fetched"]), close, data["t"][0] // 86400) if daily and daily.get("t") else {}
+        official.hold(data, days, wall(meta["asof"]) // 86400 if meta.get("asof") else None, close, wall(data["fetched"]), beside)
+    return data
+
+
+def _beside(symbol: str, thrifty: bool):
+    """Reads another series of a stock for put_right: the copy held here while it is a minute old at most, or else a new
+    one. `thrifty`: whatever is held, however old, and no request. Narrower bars and daily ones never ask for wider
+    ones, so no two of these can wait for each other."""
+    def read(tf):
+        hit = _mem.get((symbol, tf))
+        if hit and (thrifty or time.time() - hit[0] < 60):
+            return hit[1]
+        try:
+            return None if thrifty else get_bars(symbol, tf)
+        except Exception:
+            return None
+    return read
+
+
+def get_bars(symbol: str, tf: str, thrifty: bool = False) -> dict:
+    """`thrifty`: for one of many (a scan): no second request to put the first one's bars right."""
     if tf not in TF:
         raise RuntimeError(f"unknown timeframe {tf}")
     symbol = symbol.strip().upper()
@@ -1187,14 +1536,14 @@ def get_bars(symbol: str, tf: str) -> dict:
     ttl = _ttl(symbol, tf)
     now = time.time()
     hit = _mem.get(key)
-    if hit and now - hit[0] < _keep(hit, ttl):
+    if hit and now - hit[0] < _keep(hit, ttl, symbol, tf):
         M_CACHE.inc(result="memory")
         return hit[1]
     with _locks_guard:
         lock = _locks.setdefault(key, threading.Lock())
     with lock:
         hit = _mem.get(key)
-        if hit and time.time() - hit[0] < _keep(hit, ttl):
+        if hit and time.time() - hit[0] < _keep(hit, ttl, symbol, tf):
             M_CACHE.inc(result="memory")  # another thread fetched it while this one waited
             return hit[1]
         path = _disk_path(symbol, tf)
@@ -1205,7 +1554,7 @@ def get_bars(symbol: str, tf: str) -> dict:
                     disk = json.load(f)
                 if disk.get("symbol") != symbol:
                     disk = None  # another symbol's file (names collided before they were encoded): not a copy of this one
-                elif time.time() - disk.get("fetched", 0) < ttl:
+                elif (age := time.time() - disk.get("fetched", 0)) < ttl and age < _keep((disk["fetched"], disk), ttl, symbol, tf):
                     _mem[key] = (disk["fetched"], disk)
                     M_CACHE.inc(result="disk")
                     return disk
@@ -1213,6 +1562,10 @@ def get_bars(symbol: str, tf: str) -> dict:
                 disk = None
         try:
             data = fetch(symbol, tf)
+            try:
+                put_right(data, _beside(symbol, thrifty))
+            except Exception as e:
+                print(f"{symbol} {tf}: bars left as the provider gave them: {e!r}", file=sys.stderr)
         except Exception as e:  # serve the last good copy rather than nothing
             old = hit[1] if hit else disk
             if old:
@@ -1242,15 +1595,17 @@ def warm(symbol: str, tf: str) -> None:
     and finds them done or under way (get_bars and proxy_minutes each fetch a thing once)."""
     symbol = symbol.strip().upper()
     now, stock, future = time.time(), STOCK_PROXY.get(symbol), LIVE_PROXY.get(symbol)
-    if tf not in TF or tf == "x1m" or not (stock or future):
-        return
-    shut = not session_open(symbol, lag=0)
 
     def quietly(fn, *a):
         try:
             fn(*a)
         except Exception:
             pass  # add_live asks again and reports it
+    if tf in official.SEC and symbol and not (symbol[0] == "^" or "=" in symbol or _is_crypto(symbol) or hl_coin(symbol)):
+        _side.submit(quietly, get_bars, symbol, "1d")  # a stock's official days (put_right)
+    if tf not in TF or tf == "x1m" or not (stock or future):
+        return
+    shut = not session_open(symbol, lag=0)
     if stock and shut:
         _side.submit(quietly, get_bars, symbol, "x1m")
         if tf != "1d":
@@ -1310,6 +1665,14 @@ def search(q: str) -> list[dict]:
     return exact + out[:8] + [r for r in hl_rows if r not in exact]
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):  # a page closed or reloaded before its answer was out: no fault
+            super().handle_error(request, client_address)
+
+
 class Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1361,54 +1724,56 @@ class Handler(SimpleHTTPRequestHandler):
         if not u.path.startswith("/api/"):
             return super().do_GET()
         qs = urllib.parse.parse_qs(u.query)
-        g = lambda k, d="": (qs.get(k) or [d])[0]
         try:
-            if u.path == "/api/bars":
-                if g("tf", "1d") == "x1m":
-                    raise RuntimeError("unknown timeframe x1m")
-                live = g("live", "1") != "0"
-                if live:
-                    warm(g("symbol"), g("tf", "1d"))
-                data = get_bars(g("symbol"), g("tf", "1d"))
-                return self._json(_trim(data, int(g("limit", "0") or 0), live))
-            if u.path == "/api/batch":
-                syms = [s.strip().upper() for s in g("symbols").split(",") if s.strip()][:150]
-                tf = g("tf", "1d")
-                if tf == "x1m":
-                    raise RuntimeError("unknown timeframe x1m")
-                limit = int(g("limit", "0") or 0)
-                live = g("live", "0") == "1"  # scans read exchange bars; the watchlist asks for live
-
-                def one(s):
-                    try:
-                        if live:
-                            warm(s, tf)
-                        return s, _trim(get_bars(s, tf), limit, live), None
-                    except Exception as e:
-                        return s, None, str(e)
-
-                bars, errors = {}, {}
-                for s, d, err in _pool.map(one, syms):
-                    if d is not None:
-                        bars[s] = d
-                    else:
-                        errors[s] = err
-                return self._json({"bars": bars, "errors": errors})
-            if u.path == "/api/search":
-                q = g("q").strip()
-                return self._json({"results": search(q) if q else []})
-            if u.path == "/api/health":
-                return self._json({"ok": True, "cached": len(_mem)})
-            return self._json({"error": "not found"}, 404)
+            obj, code = self._answer(u.path, lambda k, d="": (qs.get(k) or [d])[0])
         except Exception as e:
-            return self._json({"error": str(e) or e.__class__.__name__}, 502)
+            obj, code = {"error": str(e) or e.__class__.__name__}, 502
+        self._json(obj, code)  # not inside the try: that this page has gone is not an error to answer it with
+
+    def _answer(self, path, g):
+        if path == "/api/bars":
+            if g("tf", "1d") == "x1m":
+                raise RuntimeError("unknown timeframe x1m")
+            live = g("live", "1") != "0"
+            if live:
+                warm(g("symbol"), g("tf", "1d"))
+            data = get_bars(g("symbol"), g("tf", "1d"))
+            return _trim(data, int(g("limit", "0") or 0), live), 200
+        if path == "/api/batch":
+            syms = [s.strip().upper() for s in g("symbols").split(",") if s.strip()][:150]
+            tf = g("tf", "1d")
+            if tf == "x1m":
+                raise RuntimeError("unknown timeframe x1m")
+            limit = int(g("limit", "0") or 0)
+            live = g("live", "0") == "1"  # scans read exchange bars; the watchlist asks for live
+
+            def one(s):
+                try:
+                    if live:
+                        warm(s, tf)
+                    return s, _trim(get_bars(s, tf, thrifty=True), limit, live), None
+                except Exception as e:
+                    return s, None, str(e)
+
+            bars, errors = {}, {}
+            for s, d, err in _pool.map(one, syms):
+                if d is not None:
+                    bars[s] = d
+                else:
+                    errors[s] = err
+            return {"bars": bars, "errors": errors}, 200
+        if path == "/api/search":
+            q = g("q").strip()
+            return {"results": search(q) if q else []}, 200
+        if path == "/api/health":
+            return {"ok": True, "cached": len(_mem)}, 200
+        return {"error": "not found"}, 404
 
 
 def main():
     os.makedirs(CACHE, exist_ok=True)
     threading.Thread(target=_prune_forever, daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    srv.daemon_threads = True
+    srv = Server(("127.0.0.1", PORT), Handler)
     print(f"Meridian on http://127.0.0.1:{PORT}", flush=True)
     try:
         srv.serve_forever()

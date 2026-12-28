@@ -3,6 +3,7 @@
 import { h, clear, store, toast, uid, fmtNum, fmtPct, fmtStamp } from './util.js';
 import { TFS, tfLabel, isIntraday, getBars } from './data.js';
 import * as T from './ta.js';
+import { priceNote } from './sim.js';
 import { api } from './api.js';
 
 const div = (a, b) => a.map((x, i) => (b[i] ? x / b[i] : NaN));
@@ -157,12 +158,12 @@ async function go() {
     const bars = await getBars(cfg.symbol, cfg.tf, { live: false });
     await new Promise((r) => setTimeout(r, 30));
     last = train(bars, { ...cfg, features: [...cfg.features] });
-    report();
+    report(priceNote(bars, 0));
   } catch (e) { clear(resEl); resEl.append(h('div', { class: 'empty' }, 'Could not train: ' + e.message)); }
 }
 const stat = (l, v, s, cls) => h('div', { class: 'stat' }, h('div', { class: 'l' }, l), h('div', { class: 'v ' + (cls || '') }, v), s ? h('div', { class: 's' }, s) : null);
 
-function report() {
+function report(rough = '') {
   const m = last, k = m.metrics, intr = isIntraday(m.tf), edge = k.aucTest - 0.5;
   clear(resEl);
   const verdict = !(k.aucTest === k.aucTest) ? 'The test period has only one outcome, so the model cannot be scored.' :
@@ -171,6 +172,7 @@ function report() {
   resEl.append(h('div', { class: 'row' }, h('h2', null, `${m.symbol} · ${tfLabel(m.tf)} · up more than ${m.threshold}% in ${m.horizon} bars`), h('span', { class: 'spacer' }),
     h('button', { class: 'primary', onclick: async () => { const { ask } = await import('./conditions.js'); const name = await ask('Save model', `${m.symbol} ${m.horizon}-bar`, 'Name'); if (!name) return; const rec = { ...m, id: uid(), name }; models.unshift(rec); persist(); T.registerIndicator(toIndicator(rec)); mount.redraw(); toast('Saved under “Models”. It is blank before its test period, so it cannot be backtested on the data it learned from.', 'ok', 9000); } }, 'Save as indicator')),
     h('p', { class: 'hint' }, `Fitted on ${fmtStamp(m.trainFrom, intr)} → ${fmtStamp(m.splitT, intr)} (${k.nTrain} bars), scored on ${fmtStamp(m.splitT, intr)} → ${fmtStamp(m.testTo, intr)} (${k.nTest} bars).`),
+    h('p', { class: 'dn', hidden: !rough }, rough),
     h('div', { class: 'card', style: { margin: '8px 0' } }, h('b', null, verdict)),
     h('div', { class: 'cards' },
       stat('Test AUC', fmtNum(k.aucTest, 3), '0.5 = no skill', edge >= 0.02 ? 'up' : ''),

@@ -1,11 +1,12 @@
 // node tests/coins.mjs — coins brought up to now from their exchange (web/js/coins.js) and streamed
 // from it (web/js/stream.js): which pair, how rows join a series, what happens when a source fails.
-import { feedOf, feedName, mergeRows, freshen, recent, note, noted, forget } from '../web/js/coins.js';
+import { feedOf, feedName, mergeRows, freshen, refine, recent, note, noted, forget } from '../web/js/coins.js';
 import { COIN_FEEDS } from '../web/js/coinfeeds.js';
-import { follows, applyTick, Streams, CoinbaseLine, KrakenLine } from '../web/js/stream.js';
+import { follows, applyTick, quoteRow, Streams, CoinbaseLine, KrakenLine } from '../web/js/stream.js';
 import { watchFor, liveCross } from '../web/js/alerts.js';
-import { aggregate, getBatch } from '../web/js/data.js';
-import { usesVolume, newRuleset, cmp, ind, num } from '../web/js/conditions.js';
+import { aggregate, getBars, getBatch } from '../web/js/data.js';
+import { usesVolume, newRuleset, cmp, ind, num, price } from '../web/js/conditions.js';
+import { simulate, priceNote } from '../web/js/sim.js';
 import { calcIndicator, IND } from '../web/js/ta.js';
 import { check, done } from './fixture.mjs';
 
@@ -84,6 +85,24 @@ try {
   check('prices of another order: not the same coin, not joined', other.gap === true && other.t.length === 2);
   const spy = { ...series('1d', 86400, [1, 2], T0), symbol: 'SPY' };
   check('anything but a coin passes through untouched', await freshen(spy, 86400) === spy);
+
+  // a coin at a few millionths: Yahoo's six decimals leave one figure of it
+  const D = Math.floor(clock / 86400) * 86400, tiny = (tf, sec, closes, end) => ({ ...series(tf, sec, closes, clock - 30, end - (closes.length - 1) * sec), symbol: 'SHIB-USD', h: closes.slice(), l: closes.slice() });
+  const real = { [D - 2 * 86400]: [3.21e-6, 3.24e-6, 3.12e-6, 3.17e-6], [D - 86400]: [3.17e-6, 3.19e-6, 3.1e-6, 3.14e-6], [D]: [3.14e-6, 3.15e-6, 3.07e-6, 3.09e-6] };
+  forget(); asked = []; answer = () => Object.entries(real).reverse().map(([t, [o, h, l, c]]) => [Number(t), l, h, o, c, 1]);
+  const coarse = tiny('1d', 86400, [4e-6, 3e-6, 3e-6, 3.09e-6], D), was = JSON.stringify(coarse), fine = await refine(coarse, 86400);
+  check('its day bars are the exchange\'s own, as far back as they go, and the older ones stay', same(fine.c, [4e-6, 3.17e-6, 3.14e-6, 3.09e-6]) && same([fine.o[2], fine.h[2], fine.l[2], fine.v[2]], [3.17e-6, 3.19e-6, 3.1e-6, 7]) && same(fine.t, coarse.t) && JSON.stringify(coarse) === was, fine);
+  check('... in one request of day candles, 289 of them', asked.length === 1 && asked[0].pathname === '/products/SHIB-USD/candles' && asked[0].searchParams.get('granularity') === '86400' && clock - Date.parse(asked[0].searchParams.get('start')) / 1000 > 288 * 86400);
+  forget(); asked = []; answer = (u) => { const g = Number(u.searchParams.get('granularity')), k = Math.floor(clock / g) * g; return [0, 1, 2, 3].map((j) => [k - j * g, (30 - j) * 1e-7, (32 + j) * 1e-7, (31 + j) * 1e-7, (31 - j) * 1e-7, 1]); };
+  const H = Math.floor(clock / 1800) * 1800, half = await refine(tiny('30m', 1800, [3e-6, 3e-6], H), 1800);
+  check('... half hours from quarter hours', asked[0].searchParams.get('granularity') === '900' && [[half.o, 3.3e-6], [half.h, 3.4e-6], [half.l, 2.8e-6], [half.c, 3e-6]].every(([x, v]) => Math.abs(x[0] / v - 1) < 1e-9), [half.o, half.h, half.l, half.c]);
+  forget(); answer = (u) => { const g = Number(u.searchParams.get('granularity')), a = Math.ceil(Date.parse(u.searchParams.get('start')) / 1000 / g) * g, out = []; for (let t = a; t <= clock; t += g) out.unshift([t, 2.8e-6, 3.2e-6, 3.1e-6, 2.9e-6, 1]); return out; };
+  const back = tiny('30m', 1800, Array(200).fill(3e-6), H), deep = await refine(back, 1800), cut = deep.c.findIndex((c) => c === 2.9e-6), first = Math.ceil((clock - 289 * 900) / 1800) * 1800;
+  check('... of which none is read by halves at the far end', cut > 40 && deep.t[cut] === first && deep.c.every((c, i) => c === (i < cut ? 3e-6 : 2.9e-6)), [cut, deep.t[cut] - first]);
+  forget(); answer = null; const left = await refine(coarse, 86400);
+  check('... or as they were, and marked, when it does not answer', same(left.c, coarse.c) && left.meta.coarse === true && !left.meta.exact && fine.meta.exact === D - 2 * 86400 && !fine.meta.coarse && !('coarse' in coarse.meta), left.meta);
+  asked = []; const zec = series('1d', 86400, [790, 800], clock - 30, D - 86400);
+  check('a coin with figures enough is not asked about', await refine(zec, 86400) === zec && asked.length === 0);
 } finally { globalThis.fetch = realFetch; Date.now = realNow; forget(); }
 
 // ── the watchlist after midnight, on day bars read before it ──
@@ -107,6 +126,116 @@ try {
     asked = []; sec = D0 - 60; forget(); await getBatch(['ZEC-USD'], '1d', { limit: 30, maxAge: 0, live: true });
     check('... with nothing asked while the bars are today\'s', asked.length === 0);
   } finally { globalThis.fetch = realFetch; Date.now = realNow; forget(); }
+}
+// ── a coin of a few millionths, as the app reads it ──
+{
+  const D = Date.UTC(2026, 11, 28) / 1000, sec = D + 3600, copy = (x) => JSON.parse(JSON.stringify(x));
+  Date.now = () => sec * 1000; forget();
+  const day = { symbol: 'SHIB-USD', tf: '1d', t: [D - 172800, D - 86400, D], o: [3e-6, 3e-6, 3e-6], h: [3e-6, 3e-6, 3.09e-6], l: [3e-6, 3e-6, 3e-6], c: [3e-6, 3e-6, 3.09e-6], v: [5, 5, 5], meta: { type: 'CRYPTOCURRENCY', tz: 'UTC', asof: sec - 20 } };
+  globalThis.fetch = async (u) => {
+    u = String(u); const say = (x) => ({ ok: true, json: async () => x });
+    if (u.startsWith('api/health')) return say({ ok: true });
+    if (u.startsWith('/api/batch')) return say({ bars: { 'SHIB-USD': copy(day) }, errors: {} });
+    if (u.startsWith('/api/bars')) return say(copy(day));
+    return say(new URL(u).searchParams.get('granularity') === '86400' ? [[D, 3.07e-6, 3.15e-6, 3.14e-6, 3.09e-6, 1], [D - 86400, 3.1e-6, 3.19e-6, 3.17e-6, 3.14e-6, 1], [D - 172800, 3.12e-6, 3.24e-6, 3.21e-6, 3.17e-6, 1]] : [[sec - 60, 3.08e-6, 3.09e-6, 3.08e-6, 3.09e-6, 1]]);
+  };
+  try {
+    const row = (await getBatch(['SHIB-USD'], '1d', { limit: 30, maxAge: 0, live: true })).bars.get('SHIB-USD'), chart = await getBars('SHIB-USD', '1d', { maxAge: 0 }), test = await getBars('SHIB-USD', '1d', { maxAge: 0, live: false });
+    check('its day\'s change is the real one in a row, not a step of Yahoo\'s sixth decimal', Math.abs(quoteRow('SHIB-USD', row).q.chg + 1.592) < 0.01, quoteRow('SHIB-USD', row).q.chg);
+    check('... and a chart and a backtest read the same closes', same(chart.c, [3.17e-6, 3.14e-6, 3.09e-6]) && same(test.c, chart.c), [chart.c, test.c]);
+  } finally { globalThis.fetch = realFetch; Date.now = realNow; forget(); }
+}
+// ── the same coin over days: a truth in minutes, an exchange that has its candles, Yahoo with six decimals of it ──
+{
+  const A = await import('../web/js/alerts.js'), real = { ...A.io }, said = [], r8 = (x) => Math.round(x * 1e8) / 1e8, r6 = (x) => Math.round(x * 1e6) / 1e6;
+  const START = Date.UTC(2026, 11, 29) / 1000, quiet = (m) => m % 7 === 3, at = (m) => r8(3.5e-6 + 4e-7 * Math.sin(m / 97) + 1e-7 * Math.sin(m / 11)); // quiet: a minute in which nobody trades on the exchange
+  let sec = START + 86400, down = false, asked = [], full = {};
+  const bar = (t, g, skip) => { let r = null; for (let m = t / 60; m < (t + g) / 60 && m * 60 <= sec; m++) { if (skip && quiet(m)) continue; const x = at(m); if (!r) r = [x, x, x, x]; r[1] = Math.max(r[1], x); r[2] = Math.min(r[2], x); r[3] = x; } return r; };
+  const yahoo = (tf) => {
+    const g = { '1m': 60, '5m': 300, '1h': 3600, '1d': 86400 }[tf], b = { symbol: 'SHIB-USD', tf, t: [], o: [], h: [], l: [], c: [], v: [], meta: { type: 'CRYPTOCURRENCY', tz: 'UTC', asof: sec - 10 } };
+    for (let t = START; t <= sec; t += g) { const r = bar(t, g); b.t.push(t); b.v.push(1); ['o', 'h', 'l', 'c'].forEach((k, i) => b[k].push(r6(r[i]))); }
+    b.c[b.c.length - 1] = at(Math.floor(sec / 60)); return b; // (its newest price has all its figures)
+  };
+  Date.now = () => sec * 1000; forget();
+  globalThis.fetch = async (u) => {
+    u = String(u); const say = (x) => ({ ok: true, json: async () => x });
+    if (u.startsWith('api/health')) return say({ ok: true });
+    if (u.startsWith('/api/bars')) return say(yahoo(new URL(u, 'http://x').searchParams.get('tf')));
+    const q = new URL(u).searchParams, g = Number(q.get('granularity')), a = Date.parse(q.get('start')) / 1000, z = Date.parse(q.get('end')) / 1000, out = []; asked.push([g, a, z]);
+    if (down) throw down === 'hang' ? Object.assign(new Error('stopped waiting'), { name: 'AbortError' }) : new Error('offline');
+    if ((z - a) / g > 299) return { ok: false, status: 400, json: async () => ({}) }; // Coinbase gives 300 at most
+    for (let t = Math.ceil(a / g) * g; t <= Math.min(z, sec); t += g) { const r = bar(t, g, true); if (r) out.unshift([t, r[2], r[1], r[0], r[3], 1]); }
+    return say(out);
+  };
+  const next = async () => { await A.tick(); await new Promise((go) => setTimeout(go, 5)); };
+  try {
+    // bars nobody traded in, and one newer than the read
+    let b = await getBars('SHIB-USD', '1m', { maxAge: 0, live: false }), k = b.t.indexOf(b.meta.exact), flat = 0, bad = 0;
+    for (let i = k + 1; i < b.t.length - 1; i++) { const m = b.t[i] / 60, x = quiet(m) ? at(m - 1) : at(m); if (quiet(m)) flat++; if ([b.o[i], b.h[i], b.l[i], b.c[i]].some((y) => y !== x)) bad++; }
+    check('a minute without a trade stands at the last price, never at Yahoo\'s one figure', k > 0 && b.t.length - k > 280 && flat > 35 && bad === 0, [b.t.length - k, flat, bad]);
+    let min = Math.floor(sec / 60) + 2; while (quiet(min) || quiet(min - 1)) min++;
+    const n0 = asked.length; sec = min * 60 - 5; forget(); await getBars('SHIB-USD', '1m', { maxAge: 0, live: false }); sec = min * 60 + 25; // read just before a minute began, used in it
+    b = await getBars('SHIB-USD', '1m', { maxAge: 0, live: false }); const e = b.t.length - 1, last = at(b.t[e - 1] / 60), px = at(b.t[e] / 60);
+    check('a minute that ended after the read is read again: it stands at its own close, and the newest at its own price', asked.length === n0 + 2 && b.t[e] === sec - 25 && b.c[e - 1] === last && b.o[e] === px && b.c[e] === px, JSON.stringify([asked.length - n0, b.o[e], b.h[e], b.l[e], b.c[e], last, px]));
+    // a read that fails
+    forget(); down = true; asked = []; b = await getBars('SHIB-USD', '1m', { maxAge: 0 });
+    check('a read that failed is not waited for twice in one load', asked.length === 1 && b.meta.coarse === true, JSON.stringify(asked));
+    sec += 13; await getBars('SHIB-USD', '1m', { maxAge: 0 }); check('... and is tried again at the chart\'s next poll', asked.length === 2, asked.length);
+    // an exchange that lets a read hang: a day chart wants its day candles and its minutes, and waits for one of them
+    forget(); down = 'hang'; asked = []; b = await getBars('SHIB-USD', '1d', { maxAge: 0 }); const waits = asked.length;
+    await Promise.allSettled([recent('cb:SHIB-USD', sec - 600, 60), recent('cb:ZEC-USD', sec - 600, 60)]); const others = asked.length;
+    check('a coin whose exchange does not answer is waited for once, not once a read; another coin is asked all the same', waits === 1 && b.meta.coarse === true && others === 1 + 1, JSON.stringify([waits, others]));
+    sec += 13; down = false; b = await getBars('SHIB-USD', '1d', { maxAge: 0 }); check('... and is asked again at the next poll', !b.meta.coarse && b.meta.exact > 0, JSON.stringify(b.meta));
+    down = true; forget(); const week = await getBars('SHIB-USD', '4h', { maxAge: 0 }); check('the mark is on the bars made from them too', week.tf === '4h' && week.meta.coarse === true); down = false;
+    // a page of older candles is kept once its last one is surely complete
+    { const len = 290 * 60, edge = Math.ceil(sec / len) * len, page = () => asked.filter(([g, a, z]) => g === 60 && a === edge - len && z === edge - 60).length, load = () => getBars('SHIB-USD', '1m', { maxAge: 0, live: false, since: edge - len }); sec = edge + 30; forget(); asked = []; await load(); const n1 = page(); sec = edge + 90; await load(); const n2 = page(); sec = edge + 200; await load();
+      check('a page of older candles is read again until a minute after its end, then kept', n1 === 1 && n2 === 2 && page() === 2, JSON.stringify([n1, n2, page()])); }
+    // rules are judged by exact bars or not at all: SMA(5) under 0.0000032 is true of the coarse ones only
+    while (!Array.from({ length: 31 }, (_, j) => at(Math.floor(sec / 60) - j)).every((x) => x > 3.3e-6 && x < 3.48e-6)) sec += 60;
+    A.io.notify = (m) => said.push(m); A.peek().list.length = 0; forget(); down = true;
+    A.addRuleAlert('SHIB-USD', '5m', newRuleset([cmp(ind('sma', { len: 5 }), 'lt', num(3.2e-6))]), false); await next(); const a = A.peek().list[0], said1 = said.length, told = a.error;
+    down = false; sec += 61; await next();
+    check('a rule is not judged by bars of one figure: the alert says why, and goes on', said1 === 0 && /Coinbase/.test(told) && said.length === 0 && a.active && a.error === null, JSON.stringify([said, told, a.error, a.active]));
+    a.active = false;
+    // a paper bot: what it has done stays done
+    const cfg = { symbol: 'SHIB-USD', tf: '5m', side: 'long', years: 0, entry: newRuleset([cmp(price('close'), 'xup', ind('sma', { len: 20 }))]), exit: newRuleset([cmp(price('close'), 'xdn', ind('sma', { len: 20 }))]) };
+    const from = Math.floor(sec / 300) * 300; said.length = 0; asked = []; forget(); A.addBot({ name: 'B', symbol: 'SHIB-USD', tf: '5m', cfg, deployedT: from }); await next();
+    const bot = A.peek().bots[0], shut = () => bot.last.trades.filter((t) => !t.open).map((t) => JSON.stringify([t.entryT, t.entryP, t.exitT, t.exitP])), kept = []; let lost = 0;
+    for (let h = 0; h < 66; h += 3) { sec += 3 * 3600; await getBars('SHIB-USD', '5m', { maxAge: 0, live: false }); /* (a chart's or a backtest's bars go back a day only) */ await next(); const now = new Set(shut()); lost += kept.filter((x) => !now.has(x)).length; for (const x of now) if (!kept.includes(x)) kept.push(x); }
+    check('a bot\'s closed trades are still the same nearly three days later', lost === 0 && kept.length > 12 && shut().length === kept.length && bot.error === null, JSON.stringify([kept.length, lost, bot.error]));
+    // ... and are those of its rules on the exchange's bars
+    full = yahoo('5m'); let r = null; full.t.forEach((t, i) => { r = bar(t, 300, true) || [r[3], r[3], r[3], r[3]]; [full.o[i], full.h[i], full.l[i], full.c[i]] = r; });
+    const truth = simulate(full, new Map([['5m', full]]), cfg, { maskBefore: from, from: full.t.indexOf(from) }).res.trades.filter((t) => !t.open).map((t) => JSON.stringify([t.entryT, t.entryP, t.exitT, t.exitP]));
+    check('... and the ones its rules make on the exchange\'s own bars', same(shut(), truth), JSON.stringify([shut().length, truth.length]));
+    const pages = asked.filter(([g, x]) => g === 300 && x % 87000 === 0), again = asked.length; sec += 61; await next(); const more = asked.length - again;
+    forget(); asked = []; sec += 61; await next(); const reload = asked.length;
+    check('... for a request a minute, and a few more after a page load', more <= 2 && reload <= 7 && new Set(pages.map((x) => x[1])).size >= 3, JSON.stringify([more, reload, pages.length]));
+    const rec = JSON.stringify(bot.last.trades), told1 = said.length; down = true; forget(); sec += 3600; await next();
+    check('... and stays as it is while the exchange does not answer', /Coinbase/.test(bot.error) && JSON.stringify(bot.last.trades) === rec && said.length === told1, `${bot.error}, ${said.length - told1} messages`); down = false; forget();
+    bot.deployedT = START - 30 * 86400; asked = []; forget(); sec += 61; await next();
+    check('... never for bars from before Yahoo\'s first', Math.min(...asked.map((x) => x[1])) > START - 87000 * 2 && asked.length < 9, JSON.stringify(asked.map((x) => x[1] - START)));
+    A.peek().bots.length = 0;
+    // a backtest says what its prices are worth
+    const test = await getBars('SHIB-USD', '5m', { maxAge: 0, live: false }), i = test.t.indexOf(test.meta.exact);
+    check('a backtest that starts before the exact prices says so, one within them does not', i > 0 && /^Before \w{3} \d+.* one or two figures/.test(priceNote(test, 0)) && priceNote(test, i) === '' && /could not be read/.test(priceNote({ ...test, meta: { coarse: true } }, i)) && priceNote(series('1d', 86400, [1, 2], T0), 0) === '', priceNote(test, 0));
+  } finally { Object.assign(A.io, real); globalThis.fetch = realFetch; Date.now = realNow; forget(); }
+}
+// ── a coin that rises through 0.0001, and an empty answer for older candles ──
+{
+  const now = Date.UTC(2026, 11, 29, 12) / 1000, t = Array.from({ length: 600 }, (_, i) => now - (599 - i) * 300); let asked = 0, empty = true, t1 = now;
+  const at = (x, up) => (up && x > now - 7200 ? 1.034e-4 : 9.71e-5 + 1e-7 * Math.sin(x / 900)), coin = (up, hi = 1) => { const c = t.map((x) => Math.round(at(x, up) * hi * 1e6) / 1e6); return { symbol: 'BONK-USD', tf: '5m', t, o: c, h: c, l: c, c, v: c, meta: { asof: now - 20 } }; };
+  let up = true; forget();
+  globalThis.fetch = async (u) => { asked++; const q = new URL(String(u)).searchParams, a = Date.parse(q.get('start')) / 1000, z = Date.parse(q.get('end')) / 1000, out = [];
+    if (empty && a < now - 87300) return { ok: true, json: async () => [] };
+    for (let x = Math.ceil(a / 300) * 300; x <= z; x += 300) out.unshift([x, at(x, up), at(x, up), at(x, up), at(x, up), 1]); return { ok: true, json: async () => out }; };
+  try {
+    const b = await refine(coin(true), 300, () => now); let n = 0; for (let i = t.indexOf(b.meta.exact); i > 0 && i < 598; i++) if (b.c[i] !== at(t[i], true)) n++;
+    check('a coin that has risen past 0.0001 keeps its exchange\'s bars for the time before', b.meta.exact > 0 && n === 0, [b.meta.exact, n]);
+    forget(); asked = 0; const dear = await refine(coin(true, 1000), 300, () => now);
+    check('... and nothing is asked for one that was always above', asked === 0 && !dear.meta.exact);
+    forget(); up = false; const early = async () => { const x = await refine(coin(false), 300, () => t1, now - 100 * 300); return x.c[230] === at(t[230], false); }, first = await early(); empty = false; t1 += 60;
+    check('an empty answer for older candles is not kept for good', !first && await early(), first);
+  } finally { globalThis.fetch = realFetch; forget(); }
 }
 // ── which rules read volume ──
 {
@@ -168,7 +297,8 @@ try {
 }
 // ── an alert set on bars far behind the market takes its side from the first fresh quote ──
 {
-  const A = await import('../web/js/alerts.js'), real = { ...A.io }, said = [], nowS = Math.floor(Date.now() / 1000);
+  const A = await import('../web/js/alerts.js'), real = { ...A.io }, said = [], RealDate = Date, noon = RealDate.UTC(2026, 11, 15, 17), nowS = noon / 1000;
+  globalThis.Date = class extends RealDate { constructor(...a) { if (a.length) super(...a); else super(noon); } static now() { return noon; } };
   const bars = (age) => ({ symbol: 'KO', tf: '1d', t: [nowS - 86400, nowS - 3600], o: [100, 100], h: [100, 100], l: [100, 100], c: [100, 100], v: [1, 1], meta: { type: 'EQUITY', open: true, asof: nowS - age } });
   A.peek().list.splice(0); // (alerts of the tests above)
   let age = 2400; A.io.getBars = async () => bars(age); A.io.notify = (m) => said.push(m);
@@ -184,6 +314,6 @@ try {
     age = 5; A.addPriceAlert('KO', 103); await settle();
     check('fresh bars decide it at once, as before', A.peek().list[0].side === 'below');
     A.peek().list.splice(0, 2);
-  } finally { Object.assign(A.io, real); }
+  } finally { Object.assign(A.io, real); globalThis.Date = RealDate; }
 }
 done('coins');

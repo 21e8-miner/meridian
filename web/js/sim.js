@@ -1,14 +1,22 @@
 // Glue between rules and the backtest engine: load the timeframes a strategy needs, then simulate.
-import { getBars } from './data.js';
+import { getBars, isIntraday } from './data.js';
 import { evalRuleset, requiredTfs } from './conditions.js';
 import { runBacktest, summarize } from './engine.js';
+import { fmtStamp } from './util.js';
 
 // c.adjusted !== false: test on total-return prices (dividends reinvested) where the data has them.
-export async function prepare(symbol, c) {
-  const opt = { adjusted: c.adjusted !== false, live: false }; // exchange bars only: no estimates in a backtest
+// since: when a paper bot was deployed; a very cheap coin's bars have to be exact from then on (coins.js, refine).
+export async function prepare(symbol, c, since) {
+  const opt = { adjusted: c.adjusted !== false, live: false, since }; // exchange bars only: no estimates in a backtest
   const base = await getBars(symbol, c.tf, opt), byTf = new Map([[c.tf, base]]);
   for (const tf of new Set([...requiredTfs(c.entry, c.tf), ...requiredTfs(c.exit, c.tf)])) if (!byTf.has(tf)) byTf.set(tf, await getBars(symbol, tf, opt));
   return { base, byTf };
+}
+// What the reader of a result from bar `from` on has to know of its prices, or '' (a very cheap coin: coins.js, refine).
+export function priceNote(base, from) {
+  const { exact, coarse } = base.meta;
+  if (coarse) return 'The exact prices of this coin could not be read just now. The ones used here have one or two figures: do not rely on this result.';
+  return base.t[from] < exact ? `Before ${fmtStamp(exact, isIntraday(base.tf))} the prices of this coin have one or two figures: do not rely on results from before then.` : '';
 }
 export function simulate(base, byTf, c, extra = {}) {
   const n = base.t.length;

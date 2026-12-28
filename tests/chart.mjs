@@ -1,11 +1,12 @@
 // node tests/chart.mjs — where a drawn line is on the real Chart against where its alert reads it
 // (web/js/chart.js, alerts.js, the bar axis in util.js), the linked crosshair, and two races in the
 // app shell (web/js/app.js), which needs the same DOM stand-in. Synthetic data, no network.
-import { check, done } from './fixture.mjs';
+import { check, done, pricing } from './fixture.mjs';
 
 // ── a DOM small enough to run chart.js and app.js under node ──
 const noop = () => {};
-const ctx = new Proxy({}, { get: (t, k) => (k === 'measureText' ? () => ({ width: 10 }) : k in t ? t[k] : noop), set: (t, k, v) => { t[k] = v; return true; } });
+let wrote = null; // [text, x, y, align] of what is written while it is a list
+const ctx = new Proxy({}, { get: (t, k) => (k === 'measureText' ? (s) => ({ width: wrote ? 6 * String(s).length : 10 }) : k === 'fillText' ? (s, x, y) => { if (wrote) wrote.push([String(s), x, y, t.textAlign]); } : k in t ? t[k] : noop), set: (t, k, v) => { t[k] = v; return true; } });
 class El {
   constructor(tag = 'div') {
     Object.assign(this, { tagName: tag.toUpperCase(), children: [], style: {}, dataset: {}, attrs: {}, className: '', textContent: '', hidden: false, nodeType: 1, clientWidth: 900, clientHeight: 500, parent: null, on: {} });
@@ -24,11 +25,11 @@ class El {
   querySelector() { return null; } querySelectorAll() { return []; } contains() { return false; } closest() { return null; }
   focus() {} blur() {} click() {} select() {}
 }
-const storage = {}, intervals = [], byId = new Map(), sent = [];
+const storage = {}, intervals = [], byId = new Map(), sent = [], socks = [], asked = [], onShow = [];
 {
   const g = globalThis;
   g.document = { createElement: (t) => new El(t), createTextNode: (s) => ({ nodeType: 3, text: s }), getElementById: (id) => { if (!byId.has(id)) byId.set(id, new El('div')); return byId.get(id); },
-    querySelector: () => null, querySelectorAll: () => [], addEventListener: noop, removeEventListener: noop, documentElement: new El('html'), body: new El('body'), hidden: false, activeElement: null, title: '' };
+    querySelector: () => null, querySelectorAll: () => [], addEventListener: (ev, fn) => { if (ev === 'visibilitychange') onShow.push(fn); }, removeEventListener: noop, documentElement: new El('html'), body: new El('body'), hidden: false, activeElement: null, title: '' };
   g.localStorage = { getItem: (k) => (k in storage ? storage[k] : null), setItem: (k, v) => { storage[k] = String(v); }, removeItem: (k) => { delete storage[k]; }, key: (i) => Object.keys(storage)[i], get length() { return Object.keys(storage).length; } };
   g.window = g; g.addEventListener = noop; g.removeEventListener = noop;
   g.getComputedStyle = () => ({ getPropertyValue: () => '#123456' });
@@ -38,7 +39,7 @@ const storage = {}, intervals = [], byId = new Map(), sent = [];
   g.history = { replaceState: (a, b, hash) => { g.location.hash = hash; } };
   g.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; }; g.clearInterval = noop; // the test fires the app's beats itself
   // every message a socket is sent, so the test can see what the app follows
-  g.WebSocket = class { constructor(url) { this.url = String(url); this.readyState = 1; setTimeout(() => this.onopen && this.onopen(), 0); } send(m) { sent.push(String(m)); } close() { this.readyState = 3; } addEventListener() {} };
+  g.WebSocket = class { constructor(url) { this.url = String(url); this.readyState = 1; socks.push(this); setTimeout(() => this.onopen && this.onopen(), 0); } send(m) { sent.push(String(m)); } close() { this.readyState = 3; } addEventListener() {} };
   g.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) }); // replaced before the app is loaded
 }
 const until = async (cond, what) => { for (let k = 0; k < 2000; k++) { if (cond()) return true; await new Promise((ok) => setTimeout(ok, 1)); } check('waited for: ' + what, false); return false; };
@@ -46,6 +47,7 @@ const until = async (cond, what) => { for (let k = 0; k < 2000; k++) { if (cond(
 const { Chart } = await import('../web/js/chart.js');
 const alerts = await import('../web/js/alerts.js');
 const { idxOfTime, timeOfIdx, barSpan, lineValue } = await import('../web/js/util.js');
+const { REGULAR } = await import('../web/js/stream.js');
 const real = { ...alerts.io }, said = [];
 alerts.io.notify = (m) => said.push(m);
 
@@ -157,6 +159,67 @@ for (const n of [196, 198, 200]) {
 }
 alerts.peek().list.length = 0; Object.assign(alerts.io, real, { notify: noop });
 
+// ── a future on the day it changes contract: up from its own close, though under the old contract's ──
+{
+  const roll = (tf) => { const b = mkB(tf, 'CL=F'); days.slice(-60).forEach((t, i) => push(b, t, i < 59 ? 90 : 88)); return { ...b, meta: { ...meta, type: 'FUTURE', prev: { t: b.t[59], c: 87 } } }; };
+  const seen = (b) => { const ch = chartOf(b), tags = []; ch.th = { ...ch.th, up: '#00aa00', down: '#aa0000' }; ch.axisTag = (y, text, bg) => tags.push(bg); ch.render(); ch.lgI = null; ch.updateLegend(); return { tag: tags[0], legend: ch.lgO.innerHTML }; };
+  const d = seen(roll('1d')), w = seen(roll('1w'));
+  check('chart on a roll day: legend and price tag say up 1.15% from the new contract\'s own close', d.legend.includes('(+1.15%)') && d.legend.includes('class="up"') && d.tag === '#00aa00', `${d.tag} ${d.legend.slice(-160)}`);
+  check('... a weekly bar is measured against the week before it', w.legend.includes('(-2.22%)') && w.tag === '#aa0000', `${w.tag} ${w.legend.slice(-160)}`);
+}
+
+// ── a price past the newest bar: a line across the chart, which has to be on it ──
+{
+  const flat = (tf, extra) => { const b = mkB(tf, 'UNG'); days.slice(-60).forEach((t) => push(b, t, 10.15)); return Object.assign(b, extra); }; // the bars span 10.13 to 10.17
+  const at = (b, px, back = 0) => { const ch = chartOf(b); ch.view.right -= back; ch.render(); const y = ch.yOf(px); return y > 0 && y < ch.L.main.h; };
+  const est = { kind: 'ext', isEst: false, from: null, price: 9.69, base: 10.15 };
+  check('chart: the price scale makes room for a price past the newest bar, on daily and intraday charts, above or below', at(flat('1d', { live: est }), 9.69) && at(flat('1d', { live: { ...est, price: 10.8 } }), 10.8) && at(flat('5m', { now: { price: 9.69, at: 1, est: false } }), 9.69));
+  // what the badge beside the symbol says of the bars
+  const badge = (live) => { const ch = chartOf(flat('5m', { live: { kind: 'ext', from: 0, price: 10.15, base: 10.15, ...live } })), find = (e) => (String(e.className || '').includes('lg-live') ? e : (e.children || []).map(find).find(Boolean)), e = find(ch.legend); return e.title || e.attrs.title; };
+  check('chart: the badge explains faded bars only where there are some: a stand-in that is merely known has drawn none', !/Faded/.test(badge({ isEst: false, src: 'xyz:NVDA', ratio: 1, est: [] })) && /Faded bars are stretches with no prints, projected from NVDA/.test(badge({ isEst: false, src: 'xyz:NVDA', ratio: 1, est: [[1, 2]] })) && /Faded/.test(badge({ isEst: true, src: 'xyz:NVDA', ratio: 1, est: [] })) && /Outside regular hours/.test(badge({ isEst: false, src: null, est: [] })), badge({ isEst: false, src: 'xyz:NVDA', ratio: 1, est: [] }));
+  { // ... and its word goes with the newest price, from one trade to the next
+    const text = (e) => (e.nodeType === 3 ? e.text : e.textContent || (e.children || []).map(text).join('')), word = (ch) => { const find = (e) => (String(e.className || '').includes('lg-live') ? e : (e.children || []).map(find).find(Boolean)), e = find(ch.legend); return e ? text(e) + (e.className.includes('real') ? '' : ' (faded)') : ''; };
+    const b = flat('5m', { live: { kind: 'fill', src: 'xyz:NVDA', ratio: 1, isEst: true, price: 10.15, est: [[1, 2]] } }), ch = chartOf(b), told = [word(ch)], after = (f) => { f(); ch.tick(); told.push(word(ch)); };
+    after(() => { b.live.isEst = false; }); after(() => { b.live.isEst = true; }); after(() => { b.live = { kind: 'ext', src: null, isEst: false, price: 10.15, base: 10.15, est: [] }; }); after(() => { delete b.live; }); after(() => { b.filled = { src: 'xyz:NVDA', from: b.t[3], to: b.t[5], est: [] }; }); after(() => { b.filled.est.push([b.t[3], b.t[4]]); });
+    check('chart: the badge says whether the newest price is an estimate, a print outside the session, or whether only older bars are estimates, and changes with the trade that changes it', told.join() === 'live est (faded),part est,live est (faded),ext hours,,,part est (faded)', told.join());
+  }
+  // the band of hours outside the session, and the words in it
+  const words = (from, px) => { const b = flat('5m', { live: { kind: 'ext', from: 0, price: 10.15, base: 10.15, isEst: false, est: [] }, ...(px ? { now: { price: px, at: 1, est: false } } : {}) }); b.live.from = b.t[from];
+    b.l[0] = 9; // (so that the newest price can stand anywhere on the scale)
+    const ch = chartOf(b, { volume: true }), all = (wrote = []); ch.render(); wrote = null; const w = ch.L.pw; return { w, at: (s) => { const x = all.find((y) => y[0] === s); return x && { a: x[3] === 'right' ? x[1] - 6 * s.length : x[1], z: x[3] === 'right' ? x[1] : x[1] + 6 * s.length, y: x[2] }; } }; };
+  const free = (x, y) => !x || !y || x.z < y.a || y.z < x.a || Math.abs(x.y - y.y) >= 12, NAME = 'outside regular hours', seen = [];
+  for (let from = 0; from < 60; from++) for (let c = 900; c <= 1080; c += 2) { const r = words(from, c / 100), name = r.at(NAME) || r.at('ext. hours'), print = r.at('latest print'); seen.push(!!print && (!name || (name.a >= 0 && name.z <= r.w)) && free(name, print)); }
+  check('chart: the name of the hours outside the session is never cut off, nor written over the newest price\'s', seen.every(Boolean) && !!words(0, 0).at(NAME) && !!words(50, 0).at('ext. hours') && !words(59, 0).at(NAME), `${seen.filter((x) => !x).length} of ${seen.length}`);
+  check('... not when the newest bar is off the screen, nor for an estimate that is in the bars', !at(flat('1d', { live: est }), 9.69, 200) && !at(flat('5m', { live: { ...est, from: 5 } }), 9.69) && !at(flat('5m'), 9.69));
+}
+
+// ── labels fine enough to tell apart ──
+{
+  const { calcIndicator, IND, defaultParams } = await import('../web/js/ta.js'), { operandText } = await import('../web/js/scanner.js'), num = (x) => Number(x.replace(/,/g, ''));
+  const series = (symbol, at, step) => { const b = mkB('1d', symbol); days.forEach((d, k) => { const c = at + step * Math.round(20 * Math.sin(k / 9)); b.t.push(d); b.o.push(c - step); b.h.push(c + 2 * step); b.l.push(c - 3 * step); b.c.push(c); b.v.push(1); }); return b; };
+  const drawn = (b, inds = []) => { const ch = chartOf(b); ch.setIndicators(inds); const all = (wrote = []); ch.render(); wrote = null; const w = ch.L.pw; // (the labels of the grid, which sit on half pixels; of a chart drawn again with a wider axis, its last pass)
+    const axis = [...new Map(all.filter((x) => x[1] === w + 7 && x[2] < ch.L.main.h && x[2] % 1).map((x) => [x[2], x[0]])).entries()]; return { ch, w, axis, pane: all.filter((x) => x[1] === w + 7 && x[2] > ch.L.main.h).map((x) => x[0]), legend: ch.lgO.innerHTML.replace(/<[^>]*>/g, '') }; };
+  for (const [sym, at, step] of [['EURUSD=X', 1.068, 0.0002], ['NG=F', 2.955, 0.004], ['6J=F', 0.0062, 0.000002], ['SHIB-USD', 3.09e-6, 3e-8], ['SPY', 740, 0.5], ['SPY', 740, 0.0002]]) {
+    const { ch, axis } = drawn(series(sym, at, step)), far = axis.filter(([y, t]) => Math.abs(ch.yOf(num(t)) - y) > 1.2);
+    check(`${sym} in steps of ${step}: no two axis labels alike, each beside its own price`, axis.length > 4 && new Set(axis.map((x) => x[1])).size === axis.length && far.length === 0, JSON.stringify(axis));
+  }
+  const eur = drawn(series('EURUSD=X', 1.068, 0.0002)), last = eur.ch.bars.c.at(-1), was = eur.ch.bars.c.at(-2);
+  check('the legend writes open, high, low, close and the change in the market\'s own steps', eur.legend.startsWith(`O ${(last - 0.0002).toFixed(4)} H ${(last + 0.0004).toFixed(4)} L ${(last - 0.0006).toFixed(4)} C ${last.toFixed(4)} ${last >= was ? '+' : ''}${(last - was).toFixed(4)} (`), eur.legend);
+  const plain = drawn(series('SPY', 740, 0.5)), shib = drawn(series('SHIB-USD', 3.09e-6, 3e-8));
+  check('the axis widens for longer labels, and goes back for the next symbol', shib.w < plain.w && shib.axis.every((x) => 7 + 6 * x[1].length < 900 - shib.w) && (() => { shib.ch.setBars(series('SPY', 740, 0.5)); wrote = []; shib.ch.render(); wrote = null; return shib.ch.L.pw === plain.w; })(), [plain.w, shib.w]);
+  const b = series('EURUSD=X', 1.068, 0.0002), pane = (id) => { const def = IND.get(id), m = drawn(b, [{ uid: id, def, label: id, params: defaultParams(def), colors: {}, out: calcIndicator(id, b, defaultParams(def)) }]); return { axis: m.pane, legend: m.ch.lgRows[0].vals.innerHTML.replace(/<[^>]*>/g, '').split(' ') }; }, macd = pane('macd'), atr = pane('atr'), rsi = pane('rsi');
+  check('the MACD and ATR of a currency are not rows of zeros; an RSI keeps its two decimals', macd.legend.length === 3 && macd.legend.every((t) => num(t) !== 0) && atr.axis.length === 2 && atr.axis.every((t) => num(t) > 0) && num(atr.legend[0]) > 0 && /^\d+\.\d\d$/.test(rsi.legend[0]), JSON.stringify([macd, atr, rsi]));
+  // a coin of a few millionths: an indicator of its differences is a thousand times smaller still
+  { const s = series('SHIB-USD', 3.09e-6, 3e-9), m = ((id) => { const def = IND.get(id), params = defaultParams(def); return drawn(s, [{ uid: id, def, label: id, params, colors: {}, out: calcIndicator(id, s, params) }]); }), macd = m('macd'), atr = m('atr'), fine = drawn(series('BONK-USD', 7.07e-6, 3.4e-10));
+    const said = macd.ch.lgRows[0].vals.innerHTML.replace(/<[^>]*>/g, '').split(' ');
+    check('SHIB: the values of MACD are not zeros, the axis of ATR tells its labels apart and has room for them', said.length === 3 && said.every((t) => num(t) !== 0) && atr.pane.length === 2 && atr.pane[0] !== atr.pane[1] && [...macd.pane, ...atr.pane].every((t) => 7 + 6 * t.length <= 900 - (t === macd.pane[0] ? macd.w : atr.w)), JSON.stringify([said, macd.w, macd.pane, atr.w, atr.pane]));
+    check('a quiet coin at 0.000007: the axis takes the ten decimals its steps need, no two labels alike, each beside its price', fine.axis.some((x) => x[1].length === 12) && fine.axis.length > 4 && new Set(fine.axis.map((x) => x[1])).size === fine.axis.length && fine.axis.every(([y, t]) => Math.abs(fine.ch.yOf(num(t)) - y) < 1.2), JSON.stringify(fine.axis));
+    const one = (sym, px) => { const b = series(sym, px, 0), d = drawn(b), v = d.axis.map((x) => num(x[1])); return v.length > 2 && v.every((x) => Math.abs(x / px - 1) < 0.02); };
+    check('a stretch at one price gets an axis of a percent around it, however small it is', one('SHIB-USD', 3e-6) && one('SPY', 740) && one('EURUSD=X', 1.07)); }
+  check('a scan writes what a rule read in its own units', operandText({ type: 'price', field: 'close' }, 1.0681, 'EURUSD=X') === '1.0681' && operandText({ type: 'ind', id: 'sma' }, 2.9551, 'NG=F') === '2.955' && operandText({ type: 'ind', id: 'rsi' }, 61.2345, 'EURUSD=X') === '61.23'
+    && operandText({ type: 'ind', id: 'macd' }, 0.00123, 'EURUSD=X') === '0.00123' && operandText({ type: 'price', field: 'volume' }, 2500000, 'SPY') === '2.50M' && operandText({ type: 'price', field: 'close' }, NaN, 'SPY') === '–');
+}
+
 // ── the app shell (the real web/js/app.js) ──
 {
   const gates = new Map(), json = (j) => ({ ok: true, status: 200, json: async () => j });
@@ -164,10 +227,13 @@ alerts.peek().list.length = 0; Object.assign(alerts.io, real, { notify: noop });
   const series = (symbol, tf, p0, extra = {}) => { const b = mkB(tf, symbol); for (let i = 300; i > 0; i--) push(b, 1700000000 - i * 86400, p0 + (300 - i) * 0.1); return { ...b, meta: { ...meta, type: 'FUTURE' }, ...extra }; };
   const quote = (symbol, type) => { const b = mkB('1d', symbol); for (let i = 29; i >= 0; i--) push(b, today - i * 86400, 100 + i); return { ...b, meta: { name: symbol, tz: type === 'EQUITY' ? 'America/New_York' : 'UTC', type, open: true, asof: now - 5 } }; };
   globalThis.fetch = async (url) => {
-    url = String(url);
+    url = String(url); asked.push(url);
     if (url.includes('api/health')) return json({ ok: true });
     if (url.includes('/api/bars')) {
       const q = new URL('http://x/' + url).searchParams, s = q.get('symbol');
+      if (s === 'EEE') return json(evening());
+      if (s === 'FFF' || s === 'FFG') return json(shut(s));
+      if (s === 'BTC-USD') return q.get('tf') === '1d' ? { ok: false, status: 502, json: async () => ({ error: 'no data' }) } : json(coin(q.get('tf')));
       if (s === 'BBB' || s === 'DDD') await new Promise((ok) => gates.set(s, ok)); // these answer when the test says so
       if (s === 'DDD') return { ok: false, status: 502, json: async () => ({ error: 'no data' }) };
       // AAA has a live estimate, as a future does: such a chart refreshes on every 5 s beat
@@ -181,6 +247,12 @@ alerts.peek().list.length = 0; Object.assign(alerts.io, real, { notify: noop });
     if (url.includes('universe.json')) return json({ sectors: [], stocks: {} });
     return { ok: false, status: 404, json: async () => ({ error: 'not in this test' }) };
   };
+  // a stock outside its hours, estimated from its perpetual at 100 (0.5 to the dollar)
+  const evening = () => { const b = quote('EEE', 'EQUITY'), at = Math.floor(Date.now() / 1000); return { ...b, meta: { ...b.meta, open: false, asof: at - 7200 }, live: { kind: 'ext', src: 'xyz:EEE', isEst: true, ratio: 0.5, price: 50, base: 129, from: null, est: [], asof: at - 2, read: at - 2, anchor: today, anchorAge: 3600 } }; };
+  // a stock that has printed nothing since Tuesday's close
+  const TUE = Date.UTC(2026, 11, 15) / 1000, shut = (s) => { const b = mkB('1d', s); for (let i = 29; i >= 0; i--) push(b, TUE - i * 86400, 50); return { ...b, meta: { name: s, tz: 'America/New_York', type: 'EQUITY', open: false, asof: TUE + 21 * 3600 } }; };
+  // a coin's last hundred bars, read this moment
+  const coin = (tf) => { const sec = tf === '1h' ? 3600 : 60, at = Date.now() / 1000, last = Math.floor(at / sec) * sec, b = mkB(tf, 'BTC-USD'); for (let i = 99; i >= 0; i--) push(b, last - i * sec, 200 - i * 0.1); return { ...b, meta: { name: 'Bitcoin', tz: 'UTC', type: 'CRYPTOCURRENCY', open: true, asof: at } }; };
   const stored = (sym) => JSON.parse(storage['meridian.draw.' + sym] || '[]');
   storage['meridian.panels'] = JSON.stringify([{ symbol: 'AAA', tf: '1d', type: 'candles', log: false, volume: true, vp: false, adj: false, inds: [], auto: {} }]);
   storage['meridian.watchlists'] = JSON.stringify({ Default: [] });
@@ -257,6 +329,12 @@ alerts.peek().list.length = 0; Object.assign(alerts.io, real, { notify: noop });
   check('app: nor does it follow the list that was left', !late.some((j) => !isUnsub(j) && /BTC/.test(names(j))), late.map(names).join(' '));
   beat(); // (the rows still tick: nothing throws with the newer list's quotes in place)
 
+  // ── a refresh the server does not answer: the rows go on with their quotes ──
+  { const real = globalThis.fetch, m = sent.length; let tries = 0; globalThis.fetch = async (u) => (String(u).includes('/api/batch') ? (tries++, { ok: false, status: 502, json: async () => ({ error: 'away' }) }) : real(u));
+    const realNow = Date.now; Date.now = () => realNow() + 60000; for (let k = 0; k < 24; k++) beat(); await until(() => tries, 'the refresh that fails'); await new Promise((ok) => setTimeout(ok, 60)); Date.now = realNow; globalThis.fetch = real;
+    const px = () => { const r = byId.get('watchlist'); const find = (e) => (e && e.className && e.className.split(' ').includes('wl-row') ? e : e && e.children ? e.children.map(find).find(Boolean) : null); return find(r); };
+    check('app: a watchlist refresh without an answer leaves the rows their feeds', !subs(m).some((j) => isUnsub(j) && /SPY/.test(names(j))) && !!px(), subs(m).map(names).join(' ')); }
+
   // ── the same with an empty list on screen: it asks for nothing, yet it too outdates the older request ──
   gates.delete('coins');
   M.api.setWatchlist('Coins2', ['ETH-USD']);
@@ -268,6 +346,95 @@ alerts.peek().list.length = 0; Object.assign(alerts.io, real, { notify: noop });
   await new Promise((ok) => setTimeout(ok, 60));
   const late2 = subs(mark2);
   check('app: an older watchlist\'s late answer follows nothing while an empty list is on screen', !late2.some((j) => !isUnsub(j) && /ETH/.test(names(j))), late2.map(names).join(' '));
+
+  // ── a pushed print: the chart's own copy moves, what the page keeps of the poll does not ──
+  const { getBars } = await import('../web/js/data.js'), rest = () => new Promise((ok) => setTimeout(ok, 20)), bars = (from) => asked.slice(from).filter((x) => x.includes('/api/bars') && x.includes('EEE')).length;
+  const yahoo = () => socks.filter((x) => x.url.includes('yahoo')).pop(), say = (px, hours, at = Date.now()) => yahoo().onmessage({ data: JSON.stringify({ type: 'pricing', message: pricing('EEE', px, at, hours) }) });
+  M.api.openChart('EEE', '1d');
+  await until(() => p.chart.bars && p.chart.bars.symbol === 'EEE' && subs(0).some((j) => !isUnsub(j) && /EEE/.test(names(j)) && j.subscribe), 'EEE, and its line');
+  say(50.25, 2); const kept = await getBars('EEE', '1d', { maxAge: 60000 });
+  check('app: a print moves the chart, not the copy of the poll the page keeps', p.bars.live.price === 50.25 && !p.bars.live.isEst && kept.live.price === 50 && kept.live.isEst && kept !== p.bars, JSON.stringify([p.bars.live, kept.live]));
+  const realNow = Date.now; let skip = 5000, n0 = asked.length; Date.now = () => realNow() + skip; beat(); await rest();
+  check('app: ... and stands after the next poll', bars(n0) === 1 && p.bars.live.price === 50.25 && !p.bars.live.isEst, JSON.stringify([bars(n0), p.bars.live]));
+
+  // ── a tab in the background polls nothing ──
+  document.hidden = true; skip = 35000; n0 = asked.length; beat(); say(50.5, REGULAR); await rest();
+  const early = bars(n0); skip = 67000; n0 = asked.length; beat(); say(50.6, REGULAR); await rest();
+  check('app: ... but the first print of another session, a minute after the last refresh, brings the bars of that session', early === 0 && bars(n0) === 1, [early, bars(n0)]);
+  skip = 85000; n0 = asked.length; document.hidden = false; for (const fn of onShow) fn(); await rest();
+  check('app: ... and all is refreshed at once when the tab comes back', bars(n0) === 1, bars(n0));
+
+  // ── a stock's first print after the close: the chart was read when there was none ──
+  { let t = (TUE + 23 * 3600) * 1000; Date.now = () => t; const first = [], later = []; // Tuesday 18:00 in New York
+    for (const [sym, wait] of [['FFF', 30000], ['FFG', 70000]]) {
+      const from = sent.length; M.api.openChart(sym, '1d'); await until(() => p.chart.bars && p.chart.bars.symbol === sym && subs(from).some((j) => !isUnsub(j) && names(j).includes(sym) && j.subscribe), sym + ', and its line');
+      const none = !p.bars.live, n = asked.length; t += wait; yahoo().onmessage({ data: JSON.stringify({ type: 'pricing', message: pricing(sym, 50.25, t, 2) }) }); const shown = p.bars.live && p.bars.live.price; await rest();
+      const asks = (k) => asked.slice(k).filter((x) => x.includes('/api/bars') && x.includes(sym)).length; first.push([none, shown, asks(n), p.bars.live && p.bars.live.price]);
+      const m = asked.length; t += 70000; yahoo().onmessage({ data: JSON.stringify({ type: 'pricing', message: pricing(sym, 50.375, t, 2) }) }); await rest(); later.push([asks(m), p.bars.live.price]);
+    }
+    check('app: ... which the next ones do not: those bars are the poll\'s to bring', JSON.stringify(later) === '[[0,50.375],[0,50.375]]', JSON.stringify(later));
+    check('app: the first print after a close is on the chart at once; where the last poll is over a minute old it also brings the evening\'s bars', JSON.stringify(first) === '[[true,50.25,0,50.25],[true,50.25,1,50.25]]', JSON.stringify(first)); }
+
+  // ── indicators go with the trades, not with the polls ──
+  let clock = Math.ceil((realNow() + skip) / 60000) * 60000 + 20000; Date.now = () => clock;
+  const ind = (uid, id, len, tf) => ({ uid, id, params: { len }, colors: {}, tf }), at = (k) => p.chart.inds[k].out[p.chart.inds[k].def.outputs[0].k], end = (k) => at(k)[p.bars.t.length - 1], mean = (n) => p.bars.c.slice(-n).reduce((x, y) => x + y, 0) / n;
+  p.cfg.inds = [ind('i1', 'sma', 3), ind('i2', 'rsi', 5), ind('i3', 'sma', 3, '1h'), ind('i4', 'sma', 3, '1d')]; // (the daily bars cannot be read)
+  const said0 = sent.length; M.api.openChart('BTC-USD', '1m');
+  await until(() => p.chart.bars && p.chart.bars.symbol === 'BTC-USD' && p.chart.inds.length === 4 && subs(said0).some((j) => j.type === 'subscribe' && names(j).includes('"ticker"')), 'the coin, its indicators and its line');
+  const cb = socks.filter((x) => x.url.includes('coinbase')).pop(), trade = (px) => cb.onmessage({ data: JSON.stringify({ type: 'ticker', product_id: 'BTC-USD', price: String(px), time: new Date(clock).toISOString() }) });
+  const again = p.recalc, wait = (ms) => new Promise((ok) => setTimeout(ok, ms)); let runs = 0; p.recalc = function (...a) { runs++; return again.apply(this, a); };
+  const rsi0 = end(1); n0 = asked.length; for (let k = 0; k < 40; k++) { clock += 100; trade(190 + k * 0.1); }
+  const during = runs; await until(() => runs, 'the indicators to follow'); await wait(20);
+  check('app: a burst of trades moves the averages and the RSI once, shortly after', during === 0 && runs === 1 && p.bars.c.at(-1) === 193.9 && Math.abs(end(0) - mean(3)) < 1e-9 && end(1) < rsi0 - 10, JSON.stringify([during, runs, p.bars.c.at(-1), end(0), mean(3), rsi0, end(1)]));
+  const legend = () => p.chart.lgRows.map((r) => (r.vals.innerHTML || r.vals.textContent || '').replace(/<[^>]*>/g, '')), first = legend()[0];
+  clock += 100; trade(191); await until(() => runs === 2, 'the indicators to follow the next trade');
+  check('app: ... which the legend says, and so on with the next', first === ((199.8 + 199.9 + 193.9) / 3).toFixed(2) && legend()[0] === mean(3).toFixed(2) && legend()[0] !== first, JSON.stringify([first, legend()[0], mean(3)]));
+  const n1 = p.bars.t.length; clock += 60000; trade(195);
+  check('app: a bar a trade has opened has its indicators at once, a higher timeframe\'s among them: no dash in the legend', p.bars.t.length === n1 + 1 && Math.abs(end(0) - mean(3)) < 1e-9 && end(1) > 0 && end(2) > 0 && !legend().slice(0, 3).some((x) => x === '' || x.includes('–')), JSON.stringify([p.bars.t.length - n1, end(0), mean(3), end(1), end(2), legend()]));
+  check('app: ... without a request, and one whose bars could not be read still says so', asked.length === n0 && !!p.chart.inds[3].out.__error, JSON.stringify([asked.slice(n0), p.chart.inds[3].out]));
+  gates.delete('BBB'); M.api.openChart('BBB', '1d'); await until(() => gates.has('BBB'), 'the request for BBB'); // the chart is blank ...
+  let threw = ''; try { trade(196); clock += 60000; trade(197); } catch (e) { threw = String(e); }
+  gates.get('BBB')(); await until(() => p.chart.bars && p.chart.bars.symbol === 'BBB' && p.chart.inds.length === 4 && p.chart.inds[0].out.__error === undefined && at(0).length === p.bars.t.length, 'BBB on the chart'); await wait(300);
+  check('app: a trade of the symbol being left does no harm to the one that is loading', threw === '' && Math.abs(end(0) - mean(3)) < 1e-9 && p.bars.c.at(-1) > 500, JSON.stringify([threw, end(0), mean(3)]));
+  delete p.recalc; p.cfg.inds = [];
+  Date.now = realNow;
+}
+{
+  // when a copy was read from the exchange feed stays with it, also through the shorter copies made from it
+  const { getBatch, getBars } = await import('../web/js/data.js'), realFetch = globalThis.fetch, doc = (s) => ({ ...mkB('1d', s), t: days, o: days, h: days, l: days, c: days, v: days, fetched: 1234 });
+  globalThis.fetch = async (url) => ({ ok: true, status: 200, json: async () => (String(url).includes('/api/batch') ? { bars: { QQQ: doc('QQQ') }, errors: {} } : doc('DIA')) });
+  const one = await getBars('DIA', '1d', { maxAge: 0 }), cut = (await getBatch(['DIA'], '1d', { limit: 30, live: true })).bars.get('DIA'), many = (await getBatch(['QQQ'], '1d', { limit: 5, maxAge: 0 })).bars.get('QQQ');
+  check('a series keeps the time it was read from the feed', one.fetched === 1234 && cut.t.length === 30 && cut.fetched === 1234 && many.fetched === 1234, JSON.stringify([one.fetched, cut.t.length, cut.fetched, many.fetched]));
+  globalThis.fetch = realFetch;
+}
+// ── indicators while a higher timeframe is being read: they go on with the trades, and only the newest run counts ──
+{
+  const p = globalThis.__meridian.panels()[0], realFetch = globalThis.fetch, realNow = Date.now; let hold = false, waiting = [], ahead = 0;
+  Date.now = () => realNow() + ahead;
+  const made = (s, tf) => { const sec = tf === '1d' ? 86400 : 300, last = Math.floor(Date.now() / 1000 / sec) * sec, k = s === 'HTB' ? 1 : 500, b = { symbol: s, tf, t: [], o: [], h: [], l: [], c: [], v: [], meta: { name: s, tz: 'UTC', type: 'EQUITY', open: true, asof: last } };
+    for (let i = 299; i >= 0; i--) { const t = last - i * sec, x = k * (130 + 8 * Math.sin(t / sec / 9)); b.t.push(t); b.v.push(10); for (const q of ['o', 'h', 'l', 'c']) b[q].push(x); } return b; };
+  globalThis.fetch = async (url) => {
+    const u = String(url), json = (j) => ({ ok: true, status: 200, json: async () => j });
+    if (!u.includes('/api/bars')) return u.includes('/api/batch') ? json({ bars: {}, errors: {} }) : { ok: false, status: 404, json: async () => ({ error: 'no' }) };
+    const q = new URL('http://x/' + u).searchParams; if (hold && q.get('tf') === '1d') await new Promise((ok) => waiting.push(ok));
+    return json(made(q.get('symbol'), q.get('tf')));
+  };
+  const day = () => ({ uid: 'day', id: 'sma', params: { len: 20 }, tf: '1d', colors: {} }), answer = () => { hold = false; waiting.splice(0).forEach((ok) => ok()); };
+  const val = (uid) => { const i = p.chart.inds.find((x) => x.uid === uid); return i ? i.out.value[p.bars.t.length - 1] : undefined; }, mean = () => p.bars.c.slice(-5).reduce((a, b) => a + b) / 5, is = (a, b) => Math.abs(a / b - 1) < 1e-9;
+  p.cfg.inds = [{ uid: 'own', id: 'sma', params: { len: 5 }, colors: {} }, day()]; globalThis.__meridian.api.openChart('HTA', '5m');
+  await until(() => p.bars && p.bars.symbol === 'HTA' && p.chart.inds.length === 2, 'a chart with an indicator of the day');
+  ahead = 90000; hold = true; const old = p.bars, poll = p.load({ keepView: true });
+  await until(() => p.bars !== old && waiting.length, 'a poll whose day bars are slow');
+  p.bars.c[p.bars.c.length - 1] = 80000; p.moved(); await new Promise((ok) => setTimeout(ok, 400)); const moved = is(val('own'), mean());
+  { const b = p.bars, t = b.t[b.t.length - 1] + 300; b.t.push(t); b.v.push(0); for (const q of ['o', 'h', 'l', 'c']) b[q].push(81000); } p.moved();
+  check('app: while a higher timeframe is read again, the indicators follow trades and a new bar has its values at once', moved && is(val('own'), mean()) && val('day') > 0, [moved, val('own'), mean(), val('day')]);
+  p.legendAction('remove', 'day'); await new Promise((ok) => setTimeout(ok, 20)); const gone = p.chart.inds.length; answer(); await poll; await new Promise((ok) => setTimeout(ok, 20));
+  check('app: an indicator removed during that read stays removed', gone === 1 && p.chart.inds.map((x) => x.uid).join() === 'own', p.chart.inds.map((x) => x.uid));
+  p.cfg.inds.push(day()); await p.compute(); hold = true; globalThis.__meridian.api.openChart('HTB', '5m');
+  await until(() => p.bars && p.bars.symbol === 'HTB' && waiting.length, 'the next symbol'); const stale = p.chart.inds.length; answer();
+  await until(() => p.chart.inds.length === 2, 'its indicators');
+  check('app: another symbol\'s chart never shows the last one\'s indicator values', stale === 0 && is(val('own'), mean()) && val('day') < 200, [stale, val('own'), val('day')]);
+  globalThis.fetch = realFetch; Date.now = realNow;
 }
 done('chart');
 process.exit(); // the app's sockets and timers would keep node alive

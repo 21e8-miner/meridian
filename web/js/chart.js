@@ -1,9 +1,9 @@
 // Canvas chart: price panes, indicator panes, automated overlays, user drawings, crosshair.
 // The chart is a view: the app computes indicators/analysis and hands them in.
-import { fmtPrice, fmtVol, fmtStamp, fmtNum, fmtPct, clamp, h, clear, MON, uid, idxOfTime, timeOfIdx, lineValue } from './util.js';
+import { fmtPrice, priceDigits, valueDigits, fmtVol, fmtStamp, fmtTime, fmtNum, fmtPct, clamp, h, clear, MON, uid, idxOfTime, timeOfIdx, lineValue, srcName, prevClose } from './util.js';
 import { isIntraday, tfLabel, liveStart, estimateTest } from './data.js';
 
-const AX = 66, TH = 22;
+const AX = 66, TH = 22; // the price axis: its width, or as much more as its labels take (this.ax); the time axis
 const TWO_POINT = new Set(['trend', 'ray', 'rect', 'fib', 'measure']);
 const FIB_DRAW = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
 
@@ -11,12 +11,21 @@ function niceStep(raw) {
   const p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
 }
+// the decimals it takes to write every multiple of `step`
+function stepDigits(step) {
+  let d = 0;
+  while (d < 12 && Math.abs(Math.round(step * 10 ** d) / (step * 10 ** d) - 1) > 1e-6) d++;
+  return d;
+}
 function rgba(hex, a) {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return hex;
   const v = parseInt(m[1], 16);
   return `rgba(${v >> 16},${(v >> 8) & 255},${v & 255},${a})`;
 }
+// What the badge beside the symbol says of the bars: the newest price is an estimate, the hours are outside the session, or
+// some bars further back are estimates.
+const badge = (b) => (!b ? '' : b.live ? (b.live.isEst ? 'live est' : b.live.kind === 'ext' ? 'ext hours' : 'part est') : b.filled && b.filled.est.length ? 'part est' : '');
 
 export class Chart {
   constructor(el, cb = {}) {
@@ -29,7 +38,7 @@ export class Chart {
     el.append(this.canvas, this.legend, this.paneLegends, this.msgEl);
     this.g = this.canvas.getContext('2d');
     this.bars = null; this.inds = []; this.auto = {}; this.drawings = []; this.trades = []; this.alertLines = [];
-    this.opt = { type: 'candles', log: false, volume: true, vp: false };
+    this.opt = { type: 'candles', log: false, volume: true, vp: false }; this.ax = AX;
     this.view = { right: 0, barW: 8, yScale: 1 };
     this.ghostT = null;
     this.tool = 'cursor'; this.mouse = null; this.sel = null; this.draft = null; this.measure = null; this.drag = null;
@@ -53,6 +62,7 @@ export class Chart {
   setBars(bars, { keepView = false } = {}) {
     const same = this.bars && bars && this.bars.symbol === bars.symbol && this.bars.tf === bars.tf;
     const grew = same ? bars.t.length - this.bars.t.length : 0;
+    if (!same) this.ax = AX;
     this.bars = bars; this.ha = null; this.msgEl.textContent = ''; this.nBars = bars ? bars.t.length : 0;
     if (bars) {
       const n = bars.t.length, d = [];
@@ -69,7 +79,7 @@ export class Chart {
   tick() {
     const g = this.bars ? this.bars.t.length - this.nBars : 0;
     if (g > 0) { this.view.right += g; this.nBars += g; }
-    this.ha = null; this.lgI = -1; this.updateLegend(); this.invalidate();
+    this.ha = null; this.lgI = -1; if (this.bars && badge(this.bars) !== this.lgBadge) this.buildLegend(); else this.updateLegend(); this.invalidate();
   }
   setMessage(m) { this.msgEl.textContent = m || ''; }
   setIndicators(list) { this.inds = list; this.buildLegend(); this.invalidate(); }
@@ -82,7 +92,7 @@ export class Chart {
   resetView() { if (!this.bars) return; this.view.barW = 8; this.view.yScale = 1; this.view.right = this.bars.t.length - 1 + 6; this.invalidate(); }
   // Crosshair mirrored from another chart (linked charts): a bar time, or null.
   setGhost(t) { if (t === this.ghostT) return; this.ghostT = t; this.invalidate(); }
-  focusIndex(i) { const pw = this.w - AX; this.view.right = i + (pw / this.view.barW) * 0.35; this.invalidate(); }
+  focusIndex(i) { const pw = this.w - this.ax; this.view.right = i + (pw / this.view.barW) * 0.35; this.invalidate(); }
 
   resize() {
     const dpr = window.devicePixelRatio || 1;
@@ -105,7 +115,7 @@ export class Chart {
     let ph = lower.length ? clamp(Math.floor(avail * 0.19), 64, 132) : 0;
     if (lower.length * ph > avail * 0.6) ph = Math.floor((avail * 0.6) / lower.length);
     const mainH = avail - lower.length * ph;
-    this.L = { pw: this.w - AX, main: { y: 0, h: mainH }, panes: lower.map((ind, k) => ({ ind, y: mainH + k * ph, h: ph })) };
+    this.L = { pw: this.w - this.ax, main: { y: 0, h: mainH }, panes: lower.map((ind, k) => ({ ind, y: mainH + k * ph, h: ph })) };
     return this.L;
   }
   xOf(i) { return this.L.pw - (this.view.right - i) * this.view.barW; }
@@ -117,6 +127,14 @@ export class Chart {
   idxToT(i) { return timeOfIdx(this.bars.t, i); }
   ptXY(pt) { return [this.xOf(this.tToIdx(pt.t)), this.yOf(pt.p)]; }
   xyPt(x, y) { return { t: this.idxToT(this.idxOf(x)), p: this.priceOf(y) }; }
+
+  // A price past the newest bar, drawn as a line across the chart, or null: a stock's newest value outside regular
+  // hours on a daily chart, or the price now where the bars end before the present and no poll will bring the next.
+  beside() {
+    const { now, live: lv } = this.bars;
+    if (now) return { price: now.price, isEst: now.est, base: lv && lv.base };
+    return lv && lv.from == null && lv.price > 0 ? lv : null;
+  }
 
   series() {
     const b = this.bars;
@@ -150,7 +168,9 @@ export class Chart {
     // main scale
     let lo = Infinity, hi = -Infinity;
     for (let i = i0; i <= i1; i++) { if (b.l[i] < lo) lo = b.l[i]; if (b.h[i] > hi) hi = b.h[i]; }
-    if (!(hi > lo)) { hi = lo * 1.01 + 0.01; lo = lo * 0.99 - 0.01; }
+    const beside = i1 === n - 1 && this.beside(); // a price drawn past the newest bar has to fit in too
+    if (beside) { lo = Math.min(lo, beside.price); hi = Math.max(hi, beside.price); }
+    if (!(hi > lo)) { const d = Math.abs(lo) * 0.01 || 0.01; hi = lo + d; lo -= d; } // (one price throughout: 1% around it)
     const R = hi - lo, xl = lo - 0.25 * R, xh = hi + 0.25 * R;
     for (const ind of this.inds) {
       if (!ind.def.overlay || ind.hidden || !ind.out || ind.out.__error) continue;
@@ -169,6 +189,8 @@ export class Chart {
     this.tticks = this.timeTicks(b, i0, i1);
     g.save(); g.beginPath(); g.rect(0, 0, pw, L.main.h); g.clip();
     this.drawGrid(i0, i1);
+    const need = Math.min(120, 12 + Math.ceil(Math.max(...[fmtPrice(this.bars.c[n - 1], b.symbol), ...this.pticks.map((k) => k[0])].map((s) => g.measureText(s).width))));
+    if (need > this.ax) { this.ax = need; g.restore(); this.render(); return; } // longer labels than the axis has room for: once more, with a wider one
     this.drawLiveBand(i0, i1);
     if (this.opt.vp) this.drawVP(b, i0, i1);
     this.drawAutoUnder(i0, i1);
@@ -184,6 +206,8 @@ export class Chart {
 
     this.drawPriceAxis(b);
     for (const p of L.panes) this.drawPane(p, b, i0, i1);
+    const wide = Math.min(120, 12 + Math.ceil(Math.max(0, ...L.panes.map((p) => p.wide))));
+    if (wide > this.ax) { this.ax = wide; this.render(); return; } // (the panes' labels have to fit as well)
     this.drawTimeAxis(b, i0, i1);
     this.drawCrosshair(b);
     this.updateLegend();
@@ -193,14 +217,14 @@ export class Chart {
     const g = this.g, L = this.L, s = this.ms;
     const pLo = this.priceOf(L.main.y + L.main.h), pHi = this.priceOf(L.main.y);
     const step = niceStep((pHi - pLo) / Math.max(2, Math.floor(L.main.h / 56)));
-    this.pticks = [];
+    const digits = stepDigits(step); this.pticks = []; // [label, y]
     g.strokeStyle = this.th.grid; g.lineWidth = 1; g.beginPath();
     let lastY = Infinity;
     for (let p = Math.ceil(pLo / step) * step; p <= pHi; p += step) {
       if (s.log && p <= 0) continue;
       const y = Math.round(this.yOf(p)) + 0.5;
       if (lastY - y < 18) continue; lastY = y;
-      g.moveTo(0, y); g.lineTo(L.pw, y); this.pticks.push([p, y]);
+      g.moveTo(0, y); g.lineTo(L.pw, y); this.pticks.push([fmtPrice(p, Math.max(digits, priceDigits(this.bars.symbol, p))), y]);
     }
     for (const k of this.tticks) { const x = Math.round(k.x) + 0.5; g.moveTo(x, 0); g.lineTo(x, L.main.h); }
     g.stroke();
@@ -214,40 +238,50 @@ export class Chart {
     if (x > L.pw) return;
     g.fillStyle = rgba(th.accent, 0.07); g.fillRect(Math.max(0, x), 0, L.pw - Math.max(0, x), L.main.h);
     g.save(); g.setLineDash([2, 3]); g.strokeStyle = rgba(th.accent, 0.8); g.beginPath(); g.moveTo(x, 0); g.lineTo(x, L.main.h); g.stroke(); g.restore();
-    if (x < L.pw - 70) { g.fillStyle = rgba(th.accent, 0.95); g.textAlign = 'left'; g.fillText(this.bars.live.kind === 'ext' ? 'outside regular hours' : 'live estimate', Math.max(4, x + 5), L.main.h - (this.opt.volume ? L.main.h * 0.16 + 10 : 10)); }
+    // its name, as much of it as there is room for, on the other side of the line of a price past the bars from that one's
+    const tx = Math.max(4, x + 5), wide = (s) => g.measureText(s).width, name = (this.bars.live.kind === 'ext' ? ['outside regular hours', 'ext. hours'] : ['live estimate', 'estimate']).find((s) => tx + wide(s) <= L.pw - 6);
+    if (!name) return;
+    const lv = this.beside(), tag = lv && this.besideTag(lv);
+    let ty = L.main.h - (this.opt.volume ? L.main.h * 0.16 + 10 : 10);
+    if (tag && Math.abs(ty - tag.y) < 14 && tx + wide(name) > L.pw - 12 - wide(tag.text)) ty = 2 * tag.line - tag.y;
+    g.fillStyle = rgba(th.accent, 0.95); g.textAlign = 'left'; g.fillText(name, tx, ty);
+  }
+  // The words beside the line of a price past the bars, and where they stand: away from the newest bar's line.
+  besideTag(lv) {
+    const line = this.yOf(lv.price);
+    return { text: lv.isEst ? 'estimate now' : 'latest print', line, y: line + (line > this.yOf(this.bars.c[this.bars.c.length - 1]) ? 9 : -9) };
   }
 
   drawPriceAxis(b) {
     const g = this.g, L = this.L, th = this.th, n = b.t.length;
-    g.fillStyle = th.bg; g.fillRect(L.pw, 0, AX, this.h);
+    g.fillStyle = th.bg; g.fillRect(L.pw, 0, this.ax, this.h);
     g.strokeStyle = th.line; g.beginPath(); g.moveTo(L.pw + 0.5, 0); g.lineTo(L.pw + 0.5, this.h - TH); g.stroke();
     g.fillStyle = th.muted; g.textAlign = 'left';
-    for (const [p, y] of this.pticks || []) g.fillText(fmtPrice(p), L.pw + 7, y);
-    const last = this.bars.c[n - 1], prev = n > 1 ? this.bars.c[n - 2] : last, col = last >= prev ? th.up : th.down, y = this.yOf(last);
+    for (const [text, y] of this.pticks) g.fillText(text, L.pw + 7, y);
+    const last = this.bars.c[n - 1], prev = n > 1 ? prevClose(this.bars) : last, col = last >= prev ? th.up : th.down, y = this.yOf(last);
     if (y > 0 && y < L.main.h) {
       g.save(); g.setLineDash([2, 3]); g.strokeStyle = col; g.globalAlpha = 0.7; g.beginPath(); g.moveTo(0, Math.round(y) + 0.5); g.lineTo(L.pw, Math.round(y) + 0.5); g.stroke(); g.restore();
-      this.axisTag(y, fmtPrice(last), col, '#0b0e12');
+      this.axisTag(y, fmtPrice(last, b.symbol), col, '#0b0e12');
     }
-    // a stock's daily chart outside regular hours: the latest extended-hours print or estimate
-    const lv = this.bars.live;
-    if (lv && lv.from == null && lv.price) {
-      const iy = this.yOf(lv.price), c2 = lv.price >= (lv.base || last) ? th.up : th.down;
+    const lv = this.beside();
+    if (lv) {
+      const tag = this.besideTag(lv), iy = tag.line, c2 = lv.price >= (lv.base || last) ? th.up : th.down;
       if (iy > 0 && iy < L.main.h) {
         g.save(); g.setLineDash([1, 3]); g.strokeStyle = c2; g.beginPath(); g.moveTo(0, Math.round(iy) + 0.5); g.lineTo(L.pw, Math.round(iy) + 0.5); g.stroke(); g.restore();
-        g.fillStyle = c2; g.textAlign = 'right'; g.fillText(lv.isEst ? 'estimate now' : 'latest print', L.pw - 6, iy + (iy > y ? 9 : -9)); g.textAlign = 'left';
-        this.axisTag(iy, fmtPrice(lv.price), c2, '#0b0e12');
+        g.fillStyle = c2; g.textAlign = 'right'; g.fillText(tag.text, L.pw - 6, tag.y); g.textAlign = 'left';
+        this.axisTag(iy, fmtPrice(lv.price, b.symbol), c2, '#0b0e12');
       }
     }
     for (const a of this.alertLines) {
       const ay = this.yOf(a.price); if (!(ay > 0 && ay < L.main.h)) continue;
       g.save(); g.setLineDash([6, 4]); g.strokeStyle = th.accent; g.beginPath(); g.moveTo(0, Math.round(ay) + 0.5); g.lineTo(L.pw, Math.round(ay) + 0.5); g.stroke(); g.restore();
       g.fillStyle = th.accent; g.textAlign = 'right'; g.fillText('ALERT ' + (a.label || ''), L.pw - 6, ay - 8); g.textAlign = 'left';
-      this.axisTag(ay, fmtPrice(a.price), th.accent, '#0b0e12');
+      this.axisTag(ay, fmtPrice(a.price, b.symbol), th.accent, '#0b0e12');
     }
   }
   axisTag(y, text, bg, fg) {
     const g = this.g, L = this.L;
-    g.fillStyle = bg; g.fillRect(L.pw + 1, Math.round(y) - 9, AX - 1, 18);
+    g.fillStyle = bg; g.fillRect(L.pw + 1, Math.round(y) - 9, this.ax - 1, 18);
     g.fillStyle = fg; g.textAlign = 'left'; g.fillText(text, L.pw + 7, Math.round(y));
   }
 
@@ -387,7 +421,7 @@ export class Chart {
     const pad = def.range ? 0 : (hi - lo) * 0.1, top = p.y + 16, hh = p.h - 22, slo = lo - (lo < 0 || !def.outputs.some((o) => o.style === 'hist') ? pad : 0), shi = hi + pad;
     const Y = (v) => top + (1 - (v - slo) / (shi - slo)) * hh;
     p.Y = Y; p.inv = (y) => slo + (1 - (y - top) / hh) * (shi - slo);
-    const fmt = def.fmt === 'vol' ? fmtVol : (v) => fmtNum(v, Math.abs(shi - slo) < 4 ? 2 : Math.abs(shi - slo) < 40 ? 1 : 0);
+    const span = Math.abs(shi - slo), fmt = def.fmt === 'vol' ? fmtVol : (v) => fmtNum(v, span < 4 ? valueDigits(span) : span < 40 ? 1 : 0);
     p.fmt = fmt;
     g.save(); g.beginPath(); g.rect(0, p.y + 1, L.pw, p.h - 1); g.clip();
     g.setLineDash([3, 4]); g.strokeStyle = rgba(th.muted, 0.55); g.beginPath();
@@ -397,6 +431,7 @@ export class Chart {
     g.restore();
     g.fillStyle = th.muted; g.textAlign = 'left';
     const ticks = def.levels && def.levels.length ? def.levels : [slo + (shi - slo) * 0.25, slo + (shi - slo) * 0.75];
+    p.wide = Math.max(...ticks.map((v) => g.measureText(fmt(v)).width));
     for (const v of ticks) { const y = Y(v); if (y > p.y + 8 && y < p.y + p.h - 6) g.fillText(fmt(v), L.pw + 7, y); }
   }
 
@@ -471,7 +506,7 @@ export class Chart {
     g.save(); g.setLineDash([4, 4]); g.strokeStyle = rgba(th.muted, 0.8); g.beginPath();
     g.moveTo(x, 0); g.lineTo(x, this.h - TH); g.moveTo(0, y); g.lineTo(L.pw, y); g.stroke(); g.restore();
     let txt = null;
-    if (m.y < L.main.h) txt = fmtPrice(this.priceOf(m.y));
+    if (m.y < L.main.h) txt = fmtPrice(this.priceOf(m.y), b.symbol);
     else { const p = L.panes.find((q) => m.y >= q.y && m.y < q.y + q.h); if (p && p.inv) txt = p.fmt(p.inv(m.y)); }
     if (txt) this.axisTag(m.y, txt, th.line, th.text);
     const label = fmtStamp(b.t[i], isIntraday(b.tf)), tw = g.measureText(label).width + 14, lx = clamp(x - tw / 2, 0, L.pw - tw);
@@ -488,7 +523,7 @@ export class Chart {
       g.fillStyle = rgba(col, Math.min(0.2, 0.06 + z.touches * 0.018)); g.fillRect(0, y1, L.pw, Math.max(2, y2 - y1));
       if (Math.abs(y1 - lastLabelY) > 16) {
         g.fillStyle = rgba(col, 0.95); g.textAlign = 'right';
-        g.fillText(`${z.kind === 'sup' ? 'Support' : 'Resistance'} ${fmtPrice(z.price)} · ${z.touches} touches`, L.pw - 8, y1 - 7); g.textAlign = 'left';
+        g.fillText(`${z.kind === 'sup' ? 'Support' : 'Resistance'} ${fmtPrice(z.price, this.bars.symbol)} · ${z.touches} touches`, L.pw - 8, y1 - 7); g.textAlign = 'left';
         lastLabelY = y1;
       }
     }
@@ -505,7 +540,7 @@ export class Chart {
         if (lv.r > 1) continue;
         const y = Math.round(this.yOf(lv.p)) + 0.5;
         g.strokeStyle = rgba(th.accent, lv.r === 0.5 || lv.r === 0.618 ? 0.75 : 0.4); g.beginPath(); g.moveTo(x0, y); g.lineTo(L.pw, y); g.stroke();
-        g.fillStyle = rgba(th.accent, 0.95); g.fillText(`${(lv.r * 100).toFixed(1)}%  ${fmtPrice(lv.p)}`, x0 < 0 ? L.pw * 0.44 : x0 + 4, y - 7);
+        g.fillStyle = rgba(th.accent, 0.95); g.fillText(`${(lv.r * 100).toFixed(1)}%  ${fmtPrice(lv.p, this.bars.symbol)}`, x0 < 0 ? L.pw * 0.44 : x0 + 4, y - 7);
       }
     }
   }
@@ -569,7 +604,7 @@ export class Chart {
     } else if (d.type === 'hline') {
       const y = Math.round(P[0][1]) + 0.5;
       g.beginPath(); g.moveTo(0, y); g.lineTo(L.pw, y); g.stroke();
-      g.fillText(fmtPrice(d.pts[0].p), 6, y - 8);
+      g.fillText(fmtPrice(d.pts[0].p, this.bars.symbol), 6, y - 8);
     } else if (d.type === 'rect') {
       const x = Math.min(P[0][0], P[1][0]), y = Math.min(P[0][1], P[1][1]), w = Math.abs(P[1][0] - P[0][0]), hh = Math.abs(P[1][1] - P[0][1]);
       g.fillStyle = rgba(col, 0.12); g.fillRect(x, y, w, hh); g.strokeRect(x + 0.5, y + 0.5, w, hh); handles();
@@ -579,7 +614,7 @@ export class Chart {
       for (const r of FIB_DRAW) {
         const p = p1 + (p0 - p1) * r, y = Math.round(this.yOf(p)) + 0.5;
         g.globalAlpha = r === 0.5 || r === 0.618 ? 1 : 0.6; g.beginPath(); g.moveTo(x0, y); g.lineTo(L.pw, y); g.stroke();
-        g.fillText(`${(r * 100).toFixed(1)}%  ${fmtPrice(p)}`, x0 + 4, y - 7);
+        g.fillText(`${(r * 100).toFixed(1)}%  ${fmtPrice(p, this.bars.symbol)}`, x0 + 4, y - 7);
       }
       g.globalAlpha = 1; handles();
     } else if (d.type === 'text') {
@@ -589,7 +624,7 @@ export class Chart {
       const [x1, y1] = P[0], [x2, y2] = P[1], dp = d.pts[1].p - d.pts[0].p, pct = (dp / d.pts[0].p) * 100;
       const barsN = Math.round(this.tToIdx(d.pts[1].t) - this.tToIdx(d.pts[0].t)), c2 = dp >= 0 ? th.up : th.down;
       g.fillStyle = rgba(c2, 0.14); g.fillRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
-      const txt = `${dp >= 0 ? '+' : ''}${fmtPrice(dp)}  (${fmtPct(pct)})  ·  ${barsN} bars`, tw = g.measureText(txt).width + 12;
+      const txt = `${dp >= 0 ? '+' : ''}${fmtPrice(dp, priceDigits(this.bars.symbol, d.pts[0].p))}  (${fmtPct(pct)})  ·  ${barsN} bars`, tw = g.measureText(txt).width + 12;
       const bx = clamp((x1 + x2) / 2 - tw / 2, 2, L.pw - tw - 2), by = Math.min(y1, y2) - 22;
       g.fillStyle = c2; g.fillRect(bx, Math.max(2, by), tw, 18); g.fillStyle = '#0b0e12'; g.fillText(txt, bx + 6, Math.max(2, by) + 9);
     }
@@ -741,15 +776,16 @@ export class Chart {
 
   // ── legends (DOM, so indicator rows are clickable) ──
   buildLegend() {
-    clear(this.legend); clear(this.paneLegends); this.lgI = -1;
+    clear(this.legend); clear(this.paneLegends); this.lgI = -1; this.lgBadge = badge(this.bars);
     if (!this.bars) return;
     const b = this.bars;
     this.lgO = h('span', { class: 'lg-ohlc' });
     this.legend.append(h('div', { class: 'lg-title' }, h('b', null, b.symbol), h('span', { class: 'lg-tf' }, tfLabel(b.tf)), h('span', { class: 'lg-name' }, b.meta.name || ''), b.adjusted ? h('span', { class: 'lg-adj', title: 'Prices include reinvested dividends' }, 'adj') : null,
       b.live ? h('span', { class: 'lg-live' + (b.live.isEst ? '' : ' real'), title: b.live.kind === 'ext'
-        ? `Outside regular hours. Solid bars are the exchange's own pre-market and after-hours prints.${b.live.src ? ` Faded bars are stretches with no prints, projected from ${b.live.src.split(':')[1]} on Hyperliquid and scaled to the last real print.` : ''}`
-        : `The exchange's free data is delayed. The faded bars are projected from ${b.live.src.split(':')[1]} on Hyperliquid, a market that trades this around the clock, scaled to the last exchange print. They are estimates and are replaced as exchange bars arrive.` },
-      b.live.isEst ? 'live est' : 'ext hours') : null,
+        ? `Outside regular hours. Solid bars are the exchange's own pre-market and after-hours prints.${b.live.src && (b.live.isEst || b.live.est.length) ? ` Faded bars are stretches with no prints, projected from ${srcName(b.live.src)} on Hyperliquid and scaled to the last real print.` : ''}`
+        : `The exchange's free data is delayed. The faded bars are projected from ${srcName(b.live.src)}${b.live.src.startsWith('yh:') ? ', a fund on the same index that is quoted without delay' : ' on Hyperliquid, a market that trades this around the clock'}, scaled to the last exchange print. They are estimates and are replaced as exchange bars arrive.` },
+      this.lgBadge) : null,
+      !b.live && b.filled && b.filled.est.length ? h('span', { class: 'lg-live', title: `The faded bars, ${fmtTime(b.filled.from)} to ${fmtTime(b.filled.to)}, fall between the end of this page's data and the first trade it heard. They are projected from ${srcName(b.filled.src)} on Hyperliquid, scaled to the trades on either side, and are replaced as exchange bars arrive.` }, this.lgBadge) : null,
       b.stale ? h('span', { class: 'lg-stale', title: 'The data provider did not answer; showing the last saved copy.' }, 'stale') : null), this.lgO);
     this.lgRows = [];
     const row = (ind) => {
@@ -761,7 +797,9 @@ export class Chart {
           h('button', { title: 'Settings', onclick: () => this.cb.onLegend && this.cb.onLegend('settings', ind.uid) }, '⚙'),
           h('button', { title: 'Remove', onclick: () => this.cb.onLegend && this.cb.onLegend('remove', ind.uid) }, '✕')));
       if (ind.out && ind.out.__error) el.classList.add('err');
-      this.lgRows.push({ ind, vals });
+      let size = 0; // the largest of its newest values says how many decimals they take
+      if (!ind.def.overlay && ind.out && !ind.out.__error) for (const o of ind.def.outputs) { const a = !o.hidden && ind.out[o.k]; if (a) for (let i = Math.max(0, a.length - 300); i < a.length; i++) if (Math.abs(a[i]) > size) size = Math.abs(a[i]); }
+      this.lgRows.push({ ind, vals, digits: valueDigits(size) });
       return el;
     };
     for (const ind of this.inds) if (ind.def.overlay || ind.hidden || (ind.out && ind.out.__error)) this.legend.append(row(ind));
@@ -774,12 +812,12 @@ export class Chart {
     const b = this.bars, n = b.t.length, hi = this.hoverIndex(), i = hi == null ? n - 1 : hi;
     if (i === this.lgI && n === this.lgN && this.lgInds === this.inds) return;
     this.lgI = i; this.lgN = n; this.lgInds = this.inds;
-    const prev = i > 0 ? b.c[i - 1] : b.o[i], ch = b.c[i] - prev, pct = (ch / prev) * 100, cls = ch >= 0 ? 'up' : 'dn';
+    const prev = i > 0 ? prevClose(b, i) : b.o[i], ch = b.c[i] - prev, pct = (ch / prev) * 100, cls = ch >= 0 ? 'up' : 'dn', px = (v) => fmtPrice(v, b.symbol);
     const pat = (this.auto.candles || []).find((c) => c.i === i);
-    this.lgO.innerHTML = `O <i class="${cls}">${fmtPrice(b.o[i])}</i> H <i class="${cls}">${fmtPrice(b.h[i])}</i> L <i class="${cls}">${fmtPrice(b.l[i])}</i> C <i class="${cls}">${fmtPrice(b.c[i])}</i> <i class="${cls}">${ch >= 0 ? '+' : ''}${fmtPrice(ch)} (${fmtPct(pct)})</i> Vol <i>${fmtVol(b.v[i])}</i>${pat ? ` <i class="${pat.bias > 0 ? 'up' : pat.bias < 0 ? 'dn' : ''}">▸ ${pat.name}</i>` : ''}`;
+    this.lgO.innerHTML = `O <i class="${cls}">${px(b.o[i])}</i> H <i class="${cls}">${px(b.h[i])}</i> L <i class="${cls}">${px(b.l[i])}</i> C <i class="${cls}">${px(b.c[i])}</i> <i class="${cls}">${ch >= 0 ? '+' : ''}${fmtPrice(ch, priceDigits(b.symbol, b.c[i]))} (${fmtPct(pct)})</i> Vol <i>${fmtVol(b.v[i])}</i>${pat ? ` <i class="${pat.bias > 0 ? 'up' : pat.bias < 0 ? 'dn' : ''}">▸ ${pat.name}</i>` : ''}`;
     for (const r of this.lgRows) {
       const ind = r.ind; if (!ind.out || ind.out.__error) { r.vals.textContent = ind.out ? 'error' : ''; continue; }
-      const f = ind.def.fmt === 'vol' ? fmtVol : (v) => (ind.def.overlay ? fmtPrice(v) : fmtNum(v, 2));
+      const f = ind.def.fmt === 'vol' ? fmtVol : (v) => (ind.def.overlay ? px(v) : fmtNum(v, r.digits));
       r.vals.innerHTML = ind.def.outputs.filter((o) => !o.hidden).map((o) => { const v = ind.out[o.k] ? ind.out[o.k][i] : NaN; return `<i style="color:${ind.colors[o.k] || ''}">${v === v ? f(v) : '–'}</i>`; }).join(' ');
     }
   }

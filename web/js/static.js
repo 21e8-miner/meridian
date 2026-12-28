@@ -13,6 +13,7 @@ const STOCK_TYPES = ['EQUITY', 'ETF'];
 const MAX_PROXY_MINUTES = 15000;
 const ANCHOR_SLACK = 120; // seconds the shared 1-minute anchor may sit behind a chart's own newest print (server.py: fresh_anchor)
 import { usLastClose, usHoliday, usEarlyClose, usCloseMin, dayCloseSec, futuresHalt, weekday } from './calendar.js';
+import { tapeOf, grow } from './tape.js';
 
 const LAG_MIN = 20;
 
@@ -52,6 +53,14 @@ export function worldSession(symbol) {
   if (key === undefined) { const i = symbol.lastIndexOf('.'); key = i > 0 ? symbol.slice(i) : null; }
   return (key && WORLD_SESSIONS[key]) || null;
 }
+// CME's coin futures do not stop for the night or for most of the weekend (server.py: COIN_FUTURES).
+const COIN_FUTURES = ['BTC', 'MBT', 'ETH', 'MET', 'SOL', 'XRP'];
+export const coinFuture = (symbol) => symbol.endsWith('=F') && COIN_FUTURES.includes(symbol.slice(0, -2).toUpperCase());
+// The trade date (its midnight) of a future's trade at wall-clock time w: it begins at 18:00 the evening
+// before, and what trades on a weekend belongs to Monday; and when the trade date of the daily bar at t begins.
+export function tradeDay(w) { const n = Math.floor((w + 6 * 3600) / 86400), wd = weekday(n); return (n + (wd >= 5 ? 7 - wd : 0)) * 86400; }
+export const tradeDayStart = (t) => t - (weekday(Math.floor(t / 86400)) === 0 ? 54 : 6) * 3600;
+
 export function sessionOpen(symbol, utc = Date.now() / 1000, lag = LAG_MIN) {
   if (isCrypto(symbol) || hlCoin(symbol)) return true;
   const w = worldSession(symbol);
@@ -63,13 +72,14 @@ export function sessionOpen(symbol, utc = Date.now() / 1000, lag = LAG_MIN) {
   const wd = (d.getUTCDay() + 6) % 7, mins = d.getUTCHours() * 60 + d.getUTCMinutes(); // Monday = 0
   const day = Math.floor(d.getTime() / 86400000); // the New York date, as calendar.js counts days
   if (symbol.endsWith('=F')) {
-    if (wd === 5) return false;
-    if (wd === 6) return mins >= 18 * 60 && futuresHalt(symbol, day + 1) !== 0;
+    const coin = coinFuture(symbol), evening = mins >= 18 * 60;
+    if (wd === 5) return coin && mins < lag && futuresHalt(symbol, day - 1) !== 0; // (a coin future's feed ends with Friday: its last minutes are still arriving)
+    if (wd === 6 && !(evening || coin)) return false;
+    if ((wd === 6 || evening) && futuresHalt(symbol, day + 1) === 0) return false; // no evening session into a day the exchange is shut
     const halt = futuresHalt(symbol, day);
     if (halt !== null && (halt ? halt + lag : 0) <= mins && mins < 18 * 60) return false; // a holiday: shut, or halted early, until the evening
-    if (mins >= 18 * 60 && futuresHalt(symbol, day + 1) === 0) return false; // no evening session into a day the exchange is shut
-    if (wd === 4) return mins < 17 * 60 + lag;
-    return !(17 * 60 + lag <= mins && mins < 18 * 60);
+    if (wd === 4) return coin ? halt !== 0 : mins < 17 * 60 + lag;
+    return coin || wd === 6 || !(17 * 60 + lag <= mins && mins < 18 * 60);
   }
   if (symbol.endsWith('=X')) {
     if (wd === 5) return false;
@@ -97,15 +107,15 @@ export function marketDay(symbol, utc = Date.now() / 1000) {
 export function liveAnchor(data, tf) {
   const T = data.t, V = data.v;
   let k = T.length - 1;
-  while (k >= 0 && !V[k]) k--;
+  while (k >= 0 && !V[k] && (k === 0 || (data.o[k] === data.c[k] && data.c[k] === data.c[k - 1]))) k--;
   if (k < 0) return null;
   const asof = data.meta.asof, asofW = asof ? wallFn(data.meta.tz)(asof) : null;
   if (tf === '1d') {
-    const close = T[k] + 17 * 3600, live = asofW !== null && T[k] - 6 * 3600 <= asofW && asofW < close;
+    const close = T[k] + (coinFuture(data.symbol) ? 18 : 17) * 3600, live = asofW !== null && tradeDayStart(T[k]) <= asofW && asofW < close;
     return [k, live ? asofW : close];
   }
   const end = T[k] + SEC[tf];
-  return [k, asofW !== null && asofW > T[k] ? Math.min(end, asofW) : end];
+  return [k, asofW !== null && asofW >= T[k] ? Math.min(end, asofW) : end];
 }
 
 export function anchorFrom1m(m1) {
@@ -129,13 +139,13 @@ export function sessionEnd(symbol, t, tf) {
 // fresh_anchor): minutes projected from an old anchor would put the proxy's range into real bars.
 export function freshAnchor(anchor, data, k, own, tf) {
   if (!anchor) return null;
-  const start = tf === '1d' ? data.t[k] - 6 * 3600 : data.t[k]; // where bar k begins (a trade date begins at 18:00)
+  const start = tf === '1d' ? tradeDayStart(data.t[k]) : data.t[k]; // where bar k begins
   const floor = data.meta.asof ? Math.max(start, own - ANCHOR_SLACK) : start;
   return anchor[0] >= floor ? anchor : null;
 }
 
 // wall-clock time -> is that minute inside the instrument's regular session, the close excluded (server.py: _regular_fn)
-function regularFn(symbol) {
+export function regularFn(symbol) {
   const w = worldSession(symbol), days = new Map();
   return (wt) => {
     const n = Math.floor(wt / 86400);
@@ -156,7 +166,7 @@ export function mergeMinutes(data, k, mins, tf, origin = null) {
   for (const [wt, o0, h0, l0, c0, v, est] of mins) {
     const o = round(o0), h = round(h0), l = round(l0), c = round(c0);
     const g = origin !== null && wt >= origin && !(regular && regular(wt)) ? origin : T[k];
-    const b = daily ? Math.floor((wt + 6 * 3600) / 86400) * 86400 : g + Math.floor((wt - g) / interval) * interval;
+    const b = daily ? tradeDay(wt) : g + Math.floor((wt - g) / interval) * interval;
     const last = T.length - 1;
     if (b <= T[last]) {
       H[last] = Math.max(H[last], h, c); L[last] = Math.min(L[last], l, c); C[last] = c; V[last] += v;
@@ -176,7 +186,8 @@ export function mergeMinutes(data, k, mins, tf, origin = null) {
   return { cols: { t: T, o: O, h: H, l: L, c: C, v: V }, partial, added: flags.length, runs };
 }
 
-export function spliceLive(data, minutes, symbol, tf, coin, now, anchor = null) {
+// `arrive`: the scale the projection has to end on, where real trades go on from it (only here: the server has no such stretch).
+export function spliceLive(data, minutes, symbol, tf, coin, now, anchor = null, arrive = 0) {
   const found = liveAnchor(data, tf);
   if (!found || !minutes.length) return data;
   const [k, own] = found;
@@ -187,8 +198,9 @@ export function spliceLive(data, minutes, symbol, tf, coin, now, anchor = null) 
   for (let j = 0; j < pm.length; j++) { if (pm[j][0] <= at - 1) i = j; else break; }
   if (i < 0 || at - 1 - pm[i][0] > 180 || !pm[i][4]) return data;
   const ratio = price / pm[i][4];
-  const first = tf === '1d' ? data.t[k] - 6 * 3600 : data.t[k]; // nothing from before bar k may fold into it
-  const mins = pm.slice(i + 1).filter((m) => m[0] >= first && sessionOpen(symbol, m[5], 0)).map(([wt, o, h, l, c]) => [wt, ratio * o, ratio * h, ratio * l, ratio * c, 0, true]);
+  const first = tf === '1d' ? tradeDayStart(data.t[k]) : data.t[k]; // nothing from before bar k may fold into it
+  const mins = pm.slice(i + 1).filter((m) => m[0] >= first && sessionOpen(symbol, m[5], 0) && (symbol.endsWith('=F') || sessionOpen(symbol, m[5] + 60, 0))).map(([wt, o, h, l, c]) => [wt, ratio * o, ratio * h, ratio * l, ratio * c, 0, true]);
+  if (arrive && Math.abs(arrive / ratio - 1) < 0.05) bridge(mins, 0, at, wall(now), arrive / ratio);
   const { cols, partial, added, runs } = mergeMinutes(data, k, mins, tf);
   if (!partial && !added) return data;
   const out = { ...data, ...cols };
@@ -197,16 +209,29 @@ export function spliceLive(data, minutes, symbol, tf, coin, now, anchor = null) 
   return out;
 }
 
+function bridge(mins, first, start, end, q) {
+  const f = (t) => 1 + (q - 1) * Math.min(1, (t - start) / (end - start));
+  for (let i = first; i < mins.length; i++) {
+    const [t, o0, h, l, c0, v, est] = mins[i], o = o0 * f(t), c = c0 * f(t + 60), mid = f(t + 30);
+    mins[i] = [t, o, Math.max(h * mid, o, c), Math.min(l * mid, o, c), c, v, est];
+  }
+}
 export function stockMinutes(rthEnd, rthClose, ext, proxy, nowWall, minGap = 120) {
   const real = new Map(), pmap = new Map();
   for (const r of ext) if (r[0] >= rthEnd) real.set(r[0], r);
   for (const r of proxy) pmap.set(r[0], r);
   const out = [];
-  let lastT = rthEnd, lastP = rthClose, ratio = null;
+  let lastT = rthEnd, lastP = rthClose, ratio = null, run = 0;
   const end = Math.floor(nowWall / 60) * 60;
   for (let m = rthEnd; m <= end; m += 60) {
     const r = real.get(m);
-    if (r) { out.push([m, r[1], r[2], r[3], r[4], r[5], false]); lastT = m + 60; lastP = r[4]; ratio = null; }
+    if (r) {
+      if (out.length > run) {
+        const near = [60, 120, 180].map((b) => pmap.get(m - b)).find(Boolean), a = pmap.has(m) ? pmap.get(m)[1] : near ? near[4] : 0;
+        if (a && r[1]) bridge(out, run, lastT, m, r[1] / (ratio * a));
+      }
+      out.push([m, r[1], r[2], r[3], r[4], r[5], false]); lastT = m + 60; lastP = r[4]; ratio = null; run = out.length;
+    }
     else if (pmap.size && m - lastT >= minGap - 60 && pmap.has(m)) {
       if (ratio === null) {
         ratio = false;
@@ -218,6 +243,12 @@ export function stockMinutes(rthEnd, rthClose, ext, proxy, nowWall, minGap = 120
   return [out, lastT];
 }
 
+// The close of a stock's newest session: the official one where the provider states it (server.py, official_close).
+export function officialClose(b) {
+  const c = b.c[b.c.length - 1], last = b.meta && b.meta.last;
+  return b.tf !== '1d' && last && Math.abs(last / c - 1) < 0.05 ? last : c;
+}
+
 export function spliceExt(data, ext, proxy, tf, coin, now) {
   const T = data.t;
   if (!T.length) return data;
@@ -226,14 +257,13 @@ export function spliceExt(data, ext, proxy, tf, coin, now) {
   const rows = [];
   for (let i = 0; i < ext.t.length; i++) if (ext.t[i] >= rthEnd) rows.push([ext.t[i], ext.o[i], ext.h[i], ext.l[i], ext.c[i], ext.v[i]]);
   const pw = proxy.map(([u, o, h, l, c]) => [wall(u), o, h, l, c]);
-  const [mins, lastReal0] = stockMinutes(rthEnd, data.c[k], rows, pw, wall(now));
+  const close = officialClose(data), [mins, lastReal0] = stockMinutes(rthEnd, close, rows, pw, wall(now));
   if (!mins.length) return data;
   const lastReal = Math.min(lastReal0, wall(now)), tail = mins[mins.length - 1];
-  const live = { kind: 'ext', src: mins.some((m) => m[6]) ? coin : null, anchor: lastReal, anchorAge: Math.floor(wall(now) - lastReal), asof: Math.floor(now), price: round(tail[4]), base: data.c[k], isEst: !!tail[6], partial: false, read: Math.floor(ext.fetched || now) };
-  if (tail[6]) { // the scale of the newest estimate, so the page can move it with each live trade
-    let p = null; for (let i = pw.length - 1; i >= 0; i--) if (pw[i][0] === tail[0]) { p = pw[i]; break; }
-    if (p && p[4]) live.ratio = Number((tail[4] / p[4]).toFixed(6));
-  }
+  const live = { kind: 'ext', src: mins.some((m) => m[6]) ? coin : null, anchor: lastReal, anchorAge: Math.floor(wall(now) - lastReal), asof: Math.floor(now), price: round(tail[4]), base: close, isEst: !!tail[6], partial: false, read: Math.floor(ext.fetched || now) };
+  // the scale of the newest estimate, or the one the newest print sets, so the page can move it with each live trade
+  let p = null; for (let i = pw.length - 1; i >= 0 && !p; i--) if (tail[6] ? pw[i][0] === tail[0] : pw[i][0] < lastReal0 && pw[i][0] >= lastReal0 - 180) p = pw[i];
+  if (p && p[4]) { live.src = coin; live.ratio = Number((tail[4] / p[4]).toFixed(6)); }
   if (daily) return { ...data, live: { ...live, from: null, bars: 0, est: [] } };
   const { cols, added, runs } = mergeMinutes(data, k, mins, tf, rthEnd);
   const out = { ...data, ...cols };
@@ -281,10 +311,35 @@ const hlCandles = (coin, interval, startS, endS) => post({ type: 'candleSnapshot
 
 const HL_KEEP = 120; // seconds: minutes read this recently stand in when Hyperliquid does not answer (server.py: HL_KEEP)
 const HL_PAUSE = 5; // seconds a failed read speaks for every chart that wanted the same (server.py: _hl_once)
+// A fund's own 1-minute bars from startS on as (utc, o, h, l, c), like a live market's candles (server.py: fund_minutes).
+export function fundMinutes(m1, startS) {
+  const wall = wallFn(m1.meta.tz), out = [];
+  for (let i = m1.t.length - 1; i >= 0; i--) {
+    const w = m1.t[i];
+    let u = 2 * w - wall(w); // by the offset at about that time ...
+    u += w - wall(u); // ... and by the one at that very time
+    if (u < startS) break;
+    out.push([u, m1.o[i], m1.h[i], m1.l[i], m1.c[i]]);
+  }
+  return out.reverse();
+}
+// The snapshot keeps a fund's minutes in two files: the sessions', and the prints around them (after the last
+// bar, and the half hour before the newest session: tools/snapshot.py, ext_prints).
+async function fundSeries(symbol) {
+  const m1 = await loadFile('1m', symbol);
+  let x = null; try { x = await loadFile('x1m', symbol); } catch { /* none in the snapshot */ }
+  return x && x.t.length ? { ...joinMinutes(m1, x), fetched: Math.max(m1.fetched || 0, x.fetched || 0) } : m1;
+}
+// Two series of minutes as one, in order of time; where both have a minute, the first one's.
+export function joinMinutes(a, b) {
+  const have = new Set(a.t), rows = [...a.t.map((t, i) => [t, a, i]), ...b.t.map((t, i) => [t, b, i]).filter(([t]) => !have.has(t))].sort((p, q) => p[0] - q[0]);
+  return { ...a, ...Object.fromEntries(['t', 'o', 'h', 'l', 'c', 'v'].map((k) => [k, rows.map(([, d, i]) => d[k][i])])) };
+}
 const proxyFailed = new Map(); // coin -> { at, e }
 const proxyCache = new Map(); // coin -> { at, first, rows, pending }
 const row = (c) => [Math.floor(Number(c.t) / 1000), Number(c.o), Number(c.h), Number(c.l), Number(c.c)];
 export async function proxyMinutes(coin, startS) {
+  if (coin.startsWith('yh:')) return fundMinutes(await fundSeries(coin.slice(3)), startS);
   const hit = proxyCache.get(coin), now = Date.now() / 1000;
   if (hit && hit.pending) { try { await hit.pending; } catch { /* retried below */ } return proxyMinutes(coin, startS); }
   if (hit && now - hit.at < 3 && hit.first <= startS) return hit.rows;
@@ -508,12 +563,52 @@ const fillOpen = (symbol, ix, now) => sessionOpen(symbol, now, ix.live[symbol] ?
 // The server reads the feed again every few seconds and can go by the clock; a published snapshot is replaced
 // when the next build lands, so here the estimate stays until the snapshot itself has reached the close.
 // Not when the market has opened again since: that copy is days old, and a shut market does not ask for days.
-function shortOfClose(symbol, own, now, toUtc) {
+// Nor when it was read (`read`) once the feed had caught up with the close: it has all there is, and a thin
+// contract's last trade was simply some minutes before the end.
+export function shortOfClose(symbol, own, now, toUtc, read = 0) {
   const first = toUtc(Math.ceil(own / 60) * 60); // the first whole minute the snapshot has not got
   if (now - first > 5 * 86400 || !sessionOpen(symbol, first, 0)) return false;
-  let open = false; // back from now in steps shorter than any break: shut, then open all the way to `first`
-  for (let u = Math.floor(now / 60) * 60 - 900; u > first; u -= 900) { if (sessionOpen(symbol, u, 0)) open = true; else if (open) return false; }
-  return true;
+  let open = 0; // back from now in steps shorter than any break: shut, then open all the way to `first`
+  for (let u = Math.floor(now / 60) * 60 - 900; u > first; u -= 900) { if (sessionOpen(symbol, u, 0)) open = open || u + 900; else if (open) return false; }
+  return !(read > (open || first + 900) + LAG_MIN * 60);
+}
+
+// A copy read during the session that has ended since stops at its own minute. Its stand-in takes it on to the
+// close, from where whatever comes after is measured (until the page has heard the close itself: stream.js, endOfDay).
+const SETTLED = 300; // seconds after a close: a copy read later has it, whenever the last trade was
+async function toClose(data, found, coin, toUtc) {
+  const { symbol, tf, meta } = data, last = data.t[data.t.length - 1], end = toUtc(Math.floor(last / 86400) * 86400 + dayClose(symbol, last)), now = Date.now() / 1000;
+  if (!found || !(meta.asof < end) || now < end || (data.fetched || 0) > end + SETTLED || now - meta.asof > MAX_PROXY_MINUTES * 60) return data;
+  const out = await carried(data, found, coin, toUtc, end);
+  return out === data ? data : { ...out, meta: { ...meta, last: out.c[out.c.length - 1] } };
+}
+// `data` taken on to the moment `end` by its stand-in, and there to `meet`, a price and its time, if it has to.
+async function carried(data, found, coin, toUtc, end, meet = null) {
+  const { symbol, tf } = data;
+  let anchor = null;
+  try { anchor = anchorFrom1m(tf === '1m' ? data : await loadFile('1m', symbol)); } catch { /* this timeframe's own last print */ }
+  anchor = freshAnchor(anchor, data, found[0], found[1], tf);
+  const rows = await proxyMinutes(coin, toUtc(anchor ? anchor[0] : found[1]) - 300), next = meet && rows.find((r) => r[0] >= meet.at);
+  return spliceLive(data, rows.filter((r) => r[0] < end), symbol, tf, coin, end, anchor, next ? meet.price / next[1] : 0);
+}
+
+// A stock or fund whose session this page hears (tape.js): its file is taken on with the trades themselves. A page opened
+// after the file was read has not heard what came in between: the stand-in fills that stretch, if there is one, from
+// the scale of the file's last price to the scale of the first trade heard (`filled`). null: neither can be had yet.
+async function taped(data, tp, found, coin, toUtc) {
+  const { symbol, tf, meta } = data, out = copyBars(data);
+  if (grow(out) || (tp.since <= meta.asof + 60 && tapeOf(symbol) === tp)) return out; // (nothing newer, for one that hears all there is, is as good)
+  const from = Math.floor(tp.since / 60) * 60, first = tp.rows.find((r) => r.to >= from), wall = wallFn(meta.tz);
+  if (!coin || !found || !first || !(from > meta.asof) || from - meta.asof > MAX_PROXY_MINUTES * 60) return null;
+  const across = await carried(data, found, coin, toUtc, from, { price: first.o, at: toUtc(first.t) });
+  if (across === data) return null;
+  const { live, ...bars } = across, sec = SEC[tf], till = wall(from), since = Math.max(wall(meta.asof), Math.floor(till / 86400) * 86400 + 34200);
+  // (a bar that real trades go on with is no estimate any more)
+  const est = live.est.map(([a, z]) => { while (z >= a && z + sec > till) z -= sec; return [a, z]; }).filter(([a, z]) => z >= a);
+  Object.assign(out, bars, { fetched: Infinity, meta: { ...meta, asof: from }, filled: { src: coin, from: Math.min(since, till), to: till, est } }); // (read, as it were, when the trades begin)
+  if (!grow(out)) return null;
+  out.fetched = data.fetched;
+  return out;
 }
 
 async function addLive(data, ix) {
@@ -523,8 +618,11 @@ async function addLive(data, ix) {
   try {
     const wall = wallFn(data.meta.tz);
     const toUtc = (w) => { const u = Math.floor(w - (wall(now) - now)); return u + Math.floor(w - wall(u)); }; // by the offset then, not now: the clocks may have changed over the weekend
-    const found = coin ? liveAnchor(data, tf) : null;
-    if (sessionOpen(symbol, now, 0) || (ix.live[symbol] && found && shortOfClose(symbol, found[1], now, toUtc))) {
+    const found = coin ? liveAnchor(data, tf) : null, tp = stock ? tapeOf(symbol) : null;
+    let mine = null;
+    if (tp && tp.rows.length) { try { mine = await taped(data, tp, found, coin, toUtc); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
+    if (sessionOpen(symbol, now, 0) || (ix.live[symbol] && found && shortOfClose(symbol, found[1], now, toUtc, data.fetched || ix.generated))) {
+      if (mine) return mine;
       // the snapshot is minutes old: project the stretch since its last exchange print
       if (!found) return data;
       let anchor = null;
@@ -532,16 +630,26 @@ async function addLive(data, ix) {
       anchor = freshAnchor(anchor, data, found[0], found[1], tf); // an old copy would also ask for hours of proxy
       const start = toUtc(anchor ? anchor[0] : found[1]) - 300;
       if (now - start > MAX_PROXY_MINUTES * 60) return data;
-      return spliceLive(data, await proxyMinutes(coin, start), symbol, tf, coin, now, anchor);
+      const minutes = await proxyMinutes(coin, start);
+      if (coin.startsWith('yh:') && sessionOpen(symbol, now, 0) && !(minutes.length && now - minutes[minutes.length - 1][0] < 6 * 3600)) return data; // it trades again and its fund does not yet (Sunday evening): Friday's last print says nothing about now
+      const out = spliceLive(data, minutes, symbol, tf, coin, now, anchor);
+      if (out !== data && coin.startsWith('yh:')) out.live.asof = Math.min(out.live.asof, (await fundSeries(coin.slice(3))).fetched || ix.generated); // as new as the fund's prints: its pushed quotes move it on from there
+      return out;
     }
-    if (stock) {
+    if (stock && data.meta.tz === 'America/New_York') { // (abroad nothing prints outside the session but its own closing auction)
       // outside regular hours: the snapshot's extended-hours prints, then estimates where it has a proxy
-      let ext = EMPTY, proxy = [];
-      if (!coin && !(ix.by.get(symbol) || { tfs: [] }).tfs.includes('x1m')) return data; // no extended prints kept and nothing to project from
+      let ext = EMPTY, proxy = [], day = mine || data;
+      if (!coin && !(ix.by.get(symbol) || { tfs: [] }).tfs.includes('x1m')) return day; // no extended prints kept and nothing to project from
       try { ext = await loadFile('x1m', symbol); } catch { /* none in the snapshot */ }
-      const end = sessionEnd(symbol, data.t[data.t.length - 1], tf), start = toUtc(end) - 300;
+      if (coin && !mine) { try { day = await toClose(data, found, coin, toUtc); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
+      const end = sessionEnd(symbol, day.t[day.t.length - 1], tf), start = toUtc(end) - 300, { live: till, ...bars } = day;
       if (coin && now - start <= MAX_PROXY_MINUTES * 60) { try { proxy = tf === '1d' ? await proxyEnds(coin, toUtc(Math.max(end, ext.t.length ? ext.t[ext.t.length - 1] + 60 : 0))) : await proxyMinutes(coin, start); } catch (e) { console.warn(`proxy unavailable for ${symbol}:`, e.message); } }
-      return spliceExt(data, ext, proxy, tf, coin, now);
+      const out = spliceExt(bars, ext, proxy, tf, coin, now);
+      if (out === bars) return day; // the first minute after the close, still as in the session
+      if (!till) return out;
+      out.live.short = till.anchor;
+      if (tf !== '1d') Object.assign(out.live, { from: till.from, partial: till.partial, bars: till.bars + out.live.bars, est: [...till.est, ...out.live.est] });
+      return out;
     }
   } catch (e) { console.warn(`live fill failed for ${symbol}:`, e.message); }
   return data;

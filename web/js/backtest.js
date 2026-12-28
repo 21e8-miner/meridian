@@ -1,10 +1,10 @@
 // Strategy Tester: point-and-click entry/exit rules, risk settings, report, parameter sweeps,
 // multi-symbol runs.
-import { h, add, clear, store, toast, menu, modal, lineChart, downloadText, toCsv, fmtPct, fmtNum, fmtPrice, fmtStamp, fmtIso, fmtIsoTime } from './util.js';
+import { h, add, clear, store, toast, menu, modal, lineChart, downloadText, toCsv, fmtPct, fmtNum, fmtPrice, priceDigits, fmtStamp, fmtIso, fmtIsoTime } from './util.js';
 import { TFS, tfLabel, isIntraday, universes } from './data.js';
 import { IND, defaultParams } from './ta.js';
 import { ruleBuilder, describeRuleset, sweepValues, cmp, price, num, ind, newRuleset } from './conditions.js';
-import { prepare, simulate } from './sim.js';
+import { prepare, simulate, priceNote } from './sim.js';
 import { yearly, knobs, getPath, setPath, sweep, splitAudit, monteCarlo, costSensitivity } from './research.js';
 import { api } from './api.js';
 import { addBot } from './alerts.js';
@@ -76,7 +76,7 @@ async function run() {
 }
 
 function report() {
-  const { base, res, stats: s, cfg: c } = last, intr = isIntraday(c.tf), n = base.t.length;
+  const { base, res, stats: s, cfg: c } = last, intr = isIntraday(c.tf), n = base.t.length, rough = priceNote(base, res.from);
   clear(resEl);
   const eqCanvas = h('canvas', { class: 'plot' }), ddCanvas = h('canvas', { class: 'plot' });
   const yrs = yearly(base, res), pos = yrs.filter((r) => r.ret > 0).length, beat = yrs.filter((r) => r.ret > r.bh).length;
@@ -86,6 +86,7 @@ function report() {
       h('button', { onclick: exportTrades, title: 'Download every trade as a CSV file' }, 'Export CSV'),
       h('button', { onclick: () => api.showTrades(c.symbol, c.tf, res.trades) }, 'Show trades on chart')),
     h('p', { class: 'hint' }, `Enter: ${describeRuleset(c.entry, c.tf)}  ·  Exit: ${describeRuleset(c.exit, c.tf)}`),
+    rough && h('p', { class: 'dn' }, rough),
     h('div', { class: 'cards' },
       stat('Net return', fmtPct(s.netPct, 1), `buy & hold ${fmtPct(s.buyHold, 1)}`, sign(s.netPct)),
       stat('CAGR', fmtPct(s.cagr, 1), `buy & hold ${fmtPct(s.buyHoldCagr, 1)}`, sign(s.cagr)),
@@ -111,14 +112,14 @@ function report() {
   });
   const tb = h('tbody');
   for (const t of res.trades.slice().reverse().slice(0, 500)) tb.append(h('tr', { onclick: () => api.showTrades(c.symbol, c.tf, res.trades) },
-    h('td', null, fmtStamp(t.entryT, intr)), h('td', null, fmtPrice(t.entryP)), h('td', null, t.open ? 'open' : fmtStamp(t.exitT, intr)), h('td', null, fmtPrice(t.exitP)), h('td', null, String(t.bars)), h('td', { class: 'l' }, t.reason), h('td', { class: sign(t.pnlPct) }, fmtPct(t.pnlPct, 2)), h('td', { class: sign(t.pnl) }, fmtNum(t.pnl, 0))));
+    h('td', null, fmtStamp(t.entryT, intr)), h('td', null, fmtPrice(t.entryP, c.symbol)), h('td', null, t.open ? 'open' : fmtStamp(t.exitT, intr)), h('td', null, fmtPrice(t.exitP, c.symbol)), h('td', null, String(t.bars)), h('td', { class: 'l' }, t.reason), h('td', { class: sign(t.pnlPct) }, fmtPct(t.pnlPct, 2)), h('td', { class: sign(t.pnl) }, fmtNum(t.pnl, 0))));
   resEl.append(h('table', { class: 'grid' }, h('thead', null, h('tr', null, ['Entry', 'Price', 'Exit', 'Price', 'Bars', 'Exit reason', 'Return', 'P&L $'].map((x, i) => h('th', { class: i === 5 ? 'l' : '' }, x)))), tb));
 }
 
 function exportTrades() {
-  const { res, cfg: c } = last, f = isIntraday(c.tf) ? fmtIsoTime : fmtIso;
+  const { res, cfg: c } = last, f = isIntraday(c.tf) ? fmtIsoTime : fmtIso, p = (x) => x.toFixed(Math.max(4, priceDigits(c.symbol, x)));
   const rows = [['symbol', 'side', 'entry_time', 'entry_price', 'exit_time', 'exit_price', 'bars', 'exit_reason', 'return_pct', 'pnl', 'open']];
-  for (const t of res.trades) rows.push([c.symbol, t.side, f(t.entryT), t.entryP.toFixed(4), f(t.exitT), t.exitP.toFixed(4), t.bars, t.reason, t.pnlPct.toFixed(4), t.pnl.toFixed(2), t.open ? 'yes' : '']);
+  for (const t of res.trades) rows.push([c.symbol, t.side, f(t.entryT), p(t.entryP), f(t.exitT), p(t.exitP), t.bars, t.reason, t.pnlPct.toFixed(4), t.pnl.toFixed(2), t.open ? 'yes' : '']);
   downloadText(`${c.symbol}-${c.tf}-trades.csv`, toCsv(rows), 'text/csv');
 }
 
@@ -134,7 +135,7 @@ async function runStress() {
 }
 
 function stressReport() {
-  const { base, byTf, res, stats: s, cfg: c } = last, intr = isIntraday(c.tf), n = base.t.length;
+  const { base, byTf, res, stats: s, cfg: c } = last, intr = isIntraday(c.tf), n = base.t.length, rough = priceNote(base, res.from);
   const sp = splitAudit(base, res);
   const mc = monteCarlo(base, res, { trials: 1000, seed: 42, sizePct: +c.sizePct || 100 });
   const cs = costSensitivity(base, byTf, c);
@@ -181,6 +182,7 @@ function stressReport() {
       h('span', { class: 'spacer' }),
       h('button', { onclick: report }, 'Back to report')),
     h('p', { class: 'hint' }, `Enter: ${describeRuleset(c.entry, c.tf)}  ·  Exit: ${describeRuleset(c.exit, c.tf)}`),
+    rough && h('p', { class: 'dn' }, rough),
     h('div', { class: 'card', style: { margin: '8px 0' } }, notes.join(' ')),
 
     h('h4', null, `In-sample vs out-of-sample · split at ${fmtStamp(base.t[sp.split], intr)} (70 / 30)`),
@@ -268,7 +270,7 @@ async function runSweep(k, typed) {
   try {
     const c = JSON.parse(JSON.stringify(cfg)), { base, byTf } = await prepare(c.symbol, c);
     await new Promise((r) => setTimeout(r, 20));
-    const sw = sweep(base, byTf, c, k, values), intr = isIntraday(c.tf), n = base.t.length, now = sweepValues(c, k, [Number(getPath(c, k.path))])[0];
+    const sw = sweep(base, byTf, c, k, values), intr = isIntraday(c.tf), n = base.t.length, rough = priceNote(base, sw.from), now = sweepValues(c, k, [Number(getPath(c, k.path))])[0];
     const bestIs = sw.rows.reduce((a, b) => (b.is.net > a.is.net ? b : a)), rank = sw.rows.slice().sort((a, b) => b.oos.net - a.oos.net).indexOf(bestIs) + 1;
     clear(resEl);
     const canvas = h('canvas', { class: 'plot' });
@@ -276,6 +278,7 @@ async function runSweep(k, typed) {
       h('div', { class: 'row' }, h('h2', null, `Sweep · ${k.label}`), h('span', { class: 'muted' }, `${c.symbol} · ${tfLabel(c.tf)} · ${values.length} value${values.length === 1 ? '' : 's'}`)),
       merged ? h('p', { class: 'hint' }, `${merged} of the ${typed.length} values asked for would run as a setting already listed (outside the setting’s range, or not a whole number), so ${merged === 1 ? 'it is' : 'they are'} not repeated.`) : null,
       h('p', { class: 'hint' }, `In-sample ${fmtStamp(base.t[sw.from], intr)} → ${fmtStamp(base.t[sw.split - 1], intr)} (buy & hold ${fmtPct(sw.bhIs, 1)}). Out-of-sample ${fmtStamp(base.t[sw.split], intr)} → ${fmtStamp(base.t[n - 1], intr)} (buy & hold ${fmtPct(sw.bhOos, 1)}).`),
+      rough && h('p', { class: 'dn' }, rough),
       h('div', { class: 'cards' },
         stat('Best in-sample value', String(bestIs.v), `in-sample ${fmtPct(bestIs.is.net, 1)}`),
         stat('That value out-of-sample', fmtPct(bestIs.oos.net, 1), `ranked ${rank} of ${sw.rows.length}`, sign(bestIs.oos.net)),
@@ -302,10 +305,10 @@ async function runMany(name, syms) {
   clear(resEl);
   const bar = h('i'), status = h('span', { class: 'muted' }, '');
   resEl.append(h('div', { class: 'row' }, h('h2', null, `${name} · ${tfLabel(cfg.tf)}`), status), h('div', { class: 'progress' }, bar));
-  const rows = [], c = JSON.parse(JSON.stringify(cfg));
+  const rows = [], rough = [], c = JSON.parse(JSON.stringify(cfg));
   for (let k = 0; k < syms.length; k++) {
     status.textContent = `${k + 1} / ${syms.length} · ${syms[k]}`; bar.style.width = ((k + 1) / syms.length) * 100 + '%';
-    try { const { base, byTf } = await prepare(syms[k], c), { res, stats } = simulate(base, byTf, c); rows.push({ sym: syms[k], ...stats, res }); } catch { /* skip symbols without data */ }
+    try { const { base, byTf } = await prepare(syms[k], c), { res, stats } = simulate(base, byTf, c); rows.push({ sym: syms[k], ...stats, res }); if (priceNote(base, res.from)) rough.push(syms[k]); } catch { /* skip symbols without data */ }
   }
   status.textContent = `${rows.length} of ${syms.length} symbols tested`;
   const all = rows.flatMap((r) => r.res.trades), wins = all.filter((t) => t.pnl > 0).length, avg = all.length ? all.reduce((s, t) => s + t.pnlPct, 0) / all.length : NaN;
@@ -322,7 +325,8 @@ async function runMany(name, syms) {
     tbl.append(h('thead', null, h('tr', null, cols.map(([k, l]) => h('th', { onclick: () => { desc = sortK === k ? !desc : true; sortK = k; draw(); } }, l + (sortK === k ? (desc ? ' ▾' : ' ▴') : ''))))),
       h('tbody', null, rows.map((r) => h('tr', { onclick: () => { cfg.symbol = r.sym; persist(); api.showTrades(r.sym, c.tf, r.res.trades); } }, cols.map(([k, , f]) => h('td', { class: k === 'netPct' ? sign(r.netPct) : '' }, f(r)))))));
   };
-  draw(); resEl.append(tbl);
+  draw(); if (rough.length) resEl.append(h('p', { class: 'dn' }, `Tested in part on prices with one or two figures, so do not rely on their rows: ${rough.join(', ')}.`));
+  resEl.append(tbl);
 }
 
 async function deploy() {

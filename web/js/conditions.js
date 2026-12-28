@@ -219,7 +219,7 @@ export function ruleBuilder(rs, { title = 'Conditions', baseTf = () => '1d', onC
       h('button', { class: 'ghost', title: 'Save these conditions for reuse', onclick: async () => { const name = await ask('Save rule set', '', 'Name for this rule set'); if (name) { saveRuleset(name, rs); draw(); } } }, 'Save')));
     tx = h('input', { type: 'text', class: 'rb-formula', value: formatRuleset(rs), spellcheck: 'false', autocomplete: 'off', placeholder: 'Type a rule and press Enter:  close > sma(200) and rsi(14) < 30 @1w',
       title: 'The same rule as text. Edit it and press Enter. Examples: sma(50) crosses above sma(200) · volume > 1.5 * volume(20).avg · candle(hammer, 3) · close > sma(30) @1w',
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); applyText(); } }, onchange: applyText });
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } }, onchange: applyText }); // (leaving the box applies it: a redraw under a box being typed in would do so half-way through)
     err = h('div', { class: 'rb-err' }); err.textContent = unusedTagNote(rs, baseTf());
     root.append(tx, err);
     if (!rs.conds.length) root.append(h('div', { class: 'rb-empty' }, 'No conditions yet. Type one above or add one below.'));

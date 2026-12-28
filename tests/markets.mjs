@@ -1,7 +1,8 @@
 // node tests/markets.mjs — the Markets view's arithmetic: period changes by calendar, breadth,
 // the treemap layout and tile colors. (Pack parity with tools/snapshot.py is in tests/parity.mjs.)
-import { stats, monthsBack, median, breadth, treemap, tileRgb, packFromBars, decodePack, calendarOf, markOld } from '../web/js/markets.js';
+import { stats, monthsBack, median, breadth, treemap, tileRgb, packFromBars, decodePack, calendarOf, markOld, tileName } from '../web/js/markets.js';
 import { seasonTable } from '../web/js/seasonality.js';
+import { prevClose } from '../web/js/util.js';
 import { dailyBars, check, done } from './fixture.mjs';
 
 const D = 86400, day = (y, m, d) => Date.UTC(y, m - 1, d) / 1000;
@@ -64,9 +65,9 @@ check('median', median([3, 1, 2]) === 2 && median([4, 1, 2, 3]) === 2.5 && media
   const fri = day(2026, 12, 25), thu = fri - D, sun = fri + 2 * D, at0 = 1798340000;
   const row = (sym, type, exch, t0, f = at0, more = {}) => ({ sym, type, exch, f, s: { t: t0 }, ...more });
   const olds = (rows) => { const n = markOld(rows); return n === rows.filter((r) => r.old).length ? rows.filter((r) => r.old).map((r) => r.sym).join() : 'count differs'; };
-  // one build read them all: Tokyo traded on Christmas, New York did not; coin futures have a bar every day
+  // one build read them all: Tokyo traded on Christmas, New York did not; coin futures trade on through a weekend
   check('old: an index abroad a day ahead does not gray the US indexes (the list as published, read in one build)', olds([row('^GSPC', 'INDEX', 'SNP', thu), row('^NDX', 'INDEX', 'Nasdaq GIDS', thu), row('^DJI', 'INDEX', 'DJI', thu), row('^FTSE', 'INDEX', 'FTSE Index', thu), row('^N225', 'INDEX', 'Osaka', fri)]) === '');
-  check('old: coin futures with a weekend bar do not gray the other futures, nor one currency the rest', olds([row('ES=F', 'FUTURE', 'CME', fri), row('CL=F', 'FUTURE', 'NY Mercantile', fri), row('KC=F', 'FUTURE', 'ICE Futures', thu), row('BTC=F', 'FUTURE', 'CME', sun), row('ETH=F', 'FUTURE', 'CME', sun)]) === ''
+  check('old: coin futures with a newer bar do not gray the other futures, nor one currency the rest', olds([row('ES=F', 'FUTURE', 'CME', fri), row('CL=F', 'FUTURE', 'NY Mercantile', fri), row('KC=F', 'FUTURE', 'ICE Futures', thu), row('BTC=F', 'FUTURE', 'CME', sun), row('ETH=F', 'FUTURE', 'CME', sun)]) === ''
     && olds([row('EURUSD=X', 'CURRENCY', 'CCY', fri, at0), row('USDJPY=X', 'CURRENCY', 'CCY', fri + D, at0 + 40), row('USDINR=X', 'CURRENCY', 'CCY', fri, at0 + 90)]) === '');
   check('old: with a server (every row read at once, no index named) a stock abroad does not gray the US ones', olds([row('AAPL', 'EQUITY', 'NasdaqGS', thu), row('MSFT', 'EQUITY', 'NasdaqGS', thu), row('7203.T', 'EQUITY', 'Tokyo', fri)]) === '');
   // the wider list is refreshed in turns: a copy from before the session changed is old, on whichever US exchange or fund venue
@@ -78,7 +79,7 @@ check('median', median([3, 1, 2]) === 2 && median([4, 1, 2, 3]) === 2.5 && media
   for (const gap of [5, 6]) { const rows = [row('SAP.DE', 'EQUITY', 'XETRA', fri, at0), row('BMW.DE', 'EQUITY', 'XETRA', fri - gap * D, at0 - 7200), row('ALV.DE', 'EQUITY', 'XETRA', fri - gap * D, at0 - 5400), row('DEAD.DE', 'EQUITY', 'XETRA', fri - 8 * D, at0 + 600)];
     check(`old: members of a market reopening after ${gap} days shut are not read yet, not stopped; eight days behind is`, olds(rows) === 'BMW.DE,ALV.DE,DEAD.DE' && !rows[1].stopped && !rows[2].stopped && rows[3].stopped === true, rows.map((r) => `${r.sym}:${r.stopped}`).join()); }
   check('old: a row with no read time cannot be shown to be current', olds([row('A', 'EQUITY', 'NYSE', fri), row('B', 'EQUITY', 'NYSE', thu, null)]) === 'B');
-  check('calendars: US venues are one, coins and their futures trade every day, an exchange not listed stands alone',
+  check('calendars: US venues are one, coins and their futures each keep their own days, an exchange not listed stands alone',
     calendarOf({ sym: 'SPY', type: 'ETF', exch: 'NYSEArca' }) === calendarOf({ sym: 'KO', type: 'EQUITY', exch: 'NYSE' }) && calendarOf({ sym: '^GSPC', type: 'INDEX', exch: 'SNP' }) === calendarOf({ sym: '^VIX', type: 'INDEX', exch: 'Cboe Indices' })
     && calendarOf({ sym: '^GSPC', type: 'INDEX', exch: 'SNP' }) !== calendarOf({ sym: '^N225', type: 'INDEX', exch: 'Osaka' }) && calendarOf({ sym: 'BTC=F', type: 'FUTURE', exch: 'CME' }) !== calendarOf({ sym: 'ES=F', type: 'FUTURE', exch: 'CME' })
     && calendarOf({ sym: 'GC=F', type: 'FUTURE', exch: 'COMEX' }) === calendarOf({ sym: 'ZN=F', type: 'FUTURE', exch: 'CBOT' }) && calendarOf({ sym: 'BTC-USD', type: 'CRYPTOCURRENCY', exch: 'CCC' }) !== calendarOf({ sym: 'EURUSD=X', type: 'CURRENCY', exch: 'CCY' })
@@ -98,5 +99,14 @@ check('median', median([3, 1, 2]) === 2 && median([4, 1, 2, 3]) === 2.5 && media
   check('seasonality: a month is measured from the previous month\'s last close', Math.abs(st.ret.get(2017 * 12) - 1) < 1e-9 && Math.abs(st.ret.get(2020 * 12) - 4) < 1e-9 && Math.abs(st.ret.get(2017 * 12 + 1)) < 1e-9 && st.med[5] === 0);
   const few = seasonTable(tt, cc, 3);
   check('seasonality: only the years asked for are counted; an odd count has a middle value; nothing from an empty history', few.firstY === 2024 && few.per[0].join() === [10, 9, 8].map((k) => st.ret.get((2016 + k) * 12)).join() && Math.abs(few.med[0] - 9) < 1e-9 && seasonTable([], []).ret.size === 0 && seasonTable([day(2026, 1, 5)], [5]).per.every((a) => !a.length));
+}
+check('a tile says the symbol as people know it', ['HYPE32196-USD', 'SN51-USD', 'BTC-USD', 'NFT9816-USD'].map((x) => tileName(x, 'CRYPTOCURRENCY')).join() === 'HYPE,SN51,BTC,NFT' && tileName('NQ=F', 'FUTURE') === 'NQ' && tileName('EURUSD=X', 'CURRENCY') === 'EURUSD' && tileName('BRK-B', 'EQUITY') === 'BRK-B' && tileName('7203.T', 'EQUITY') === '7203.T' && tileName('^GSPC', 'INDEX') === '^GSPC');
+{ // a continuous future on the day it changes contract: natural gas, 2026-12-28
+  const t = [23, 24, 28].map((d) => day(2026, 12, d)), b = { t, o: [3.5, 3.5, 3.017], h: [3.6, 3.6, 3.02], l: [3.4, 3.4, 2.98], c: [3.543, 3.444, 2.991], v: [9, 9, 9], meta: { type: 'FUTURE', prev: { t: t[2], c: 3.125 } } };
+  const p = packFromBars(b), one = (x) => stats(x).chg['1D'].toFixed(2);
+  check('a new contract is measured against its own previous close', prevClose(b) === 3.125 && prevClose(b, 1) === 3.543 && prevClose(b, 0) !== prevClose(b, 0) && one(p) === '-4.29', one(p));
+  check('... from the summary file as well', one(decodePack({ d0: t[0] / D, dd: [1, 4], c: b.c, dv: 0, f: 7, pv: 3.125 })) === '-4.29' && one(decodePack({ d0: t[0] / D, dd: [1, 4], c: b.c, dv: 0, f: 7 })) === '-13.15');
+  const later = { ...b, t: [...t, day(2026, 12, 29)], c: [...b.c, 3.01] };
+  check('... and the next day against the bar before, as always', prevClose(later) === 2.991 && !('prev' in packFromBars({ ...later, v: [9, 9, 9, 9] })));
 }
 done('markets');

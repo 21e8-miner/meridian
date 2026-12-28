@@ -130,4 +130,34 @@ fri = ets(2026, 11, 27, 13, 0)
 check("short day: the session ends 13:00, its bars are final 13:30, and a copy read 13:45 is not read again that day or at the weekend",
       snap.last_close(ets(2026, 11, 27, 17, 0)) == fri and not snap.stock_session(fri + snap.SETTLE) and snap.stock_session(fri + snap.SETTLE - 60)
       and all(snap.due_score(ets(2026, 11, 27, 13, 45), "1d", t, snap.stock_session(t), snap.last_close(t)) == 0 for t in (ets(2026, 11, 27, 16, 45), ets(2026, 11, 28, 12, 0), ets(2026, 11, 30, 9, 0))))
+
+# ── one build object, with a stand-in for the provider ──
+import tempfile
+real_fetch, real_look, server = snap.server._fetch_yahoo, dict(snap.server._lookups), snap.server
+W = lambda d, h, m=0: int(datetime(2026, 12, d, h, m, tzinfo=ZoneInfo("UTC")).timestamp())  # exchange wall-clock time
+def ext_doc(symbol, stamps):
+    return {"symbol": symbol, "tf": "x1m", "t": list(stamps), **{k: [100.0 + i for i in range(len(stamps))] for k in "ohlc"}, "v": [1] * len(stamps), "meta": {"type": "ETF", "tz": "America/New_York"}, "fetched": 7}
+with tempfile.TemporaryDirectory() as tmp:
+    try:
+        b = snap.Build(tmp, None, 9)
+        os.makedirs(os.path.join(tmp, "data", "x1m"), exist_ok=True)
+        # a refusal met while looking up a future's contract does not reach the caller, but the build must slow down for it all the same
+        def refused(symbol, tf, rng=None):
+            if symbol == "NG=F": server._lookups["refused"] += 1
+            return ext_doc(symbol, [W(28, 9, 30)])
+        server._fetch_yahoo = refused
+        server._lookups["refused"] = b.refused = 5
+        b.yahoo("SPY", "1d"); a0 = b.throttled; b.yahoo("NG=F", "1d"); a1 = b.throttled; b.yahoo("SPY", "1d")
+        check("build: the provider refusing a contract counts as one refusal of the build, once", (a0, a1, b.throttled) == (0, 1, 1), str((a0, a1, b.throttled)))
+        # the extended prints a build keeps
+        regular = [W(24, 9, 30 + k) for k in range(20)] + [W(28, 9, 30 + k) for k in range(8)]
+        stamps = [W(24, 16, 5), W(28, 8, 40), W(28, 8, 59), W(28, 9, 0), W(28, 9, 29), W(28, 9, 30), W(28, 9, 37), W(28, 9, 38), W(28, 16, 1)]
+        kept, b.put = {}, lambda tf, symbol, d, raw=None: kept.__setitem__(symbol, [t for t in d["t"]])
+        server._fetch_yahoo = lambda symbol, tf, rng=None: ext_doc(symbol, stamps)
+        for s in ("SPY", "IWM", "DIA"): b.ext_prints(s, regular)
+        check("build: prints since the last regular bar are kept", kept["SPY"] == [W(28, 9, 38), W(28, 16, 1)], str(kept["SPY"]))
+        check("build: ... and for the funds the Russell and Dow futures move with, the half hour before the newest session too", kept["IWM"] == kept["DIA"] == [W(28, 9, 0), W(28, 9, 29), W(28, 9, 38), W(28, 16, 1)], str(kept["IWM"]))
+        check("build: ... which are the funds server.py names", {v[3:] for v in server.LIVE_PROXY.values() if v.startswith("yh:")} == {"IWM", "DIA"})
+    finally:
+        server._fetch_yahoo = real_fetch; server._lookups.clear(); server._lookups.update(real_look)
 print("all passed" if not fails else f"{fails} FAILED"); sys.exit(1 if fails else 0)

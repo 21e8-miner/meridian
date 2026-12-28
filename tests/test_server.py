@@ -105,11 +105,24 @@ check("futures: a Good Friday with the jobs report (the month's first Friday) tr
       so("NQ=F", at(2026, 4, 2, 20, 0)) and so("NQ=F", at(2026, 4, 3, 9, 0), lag=0) and not so("NQ=F", at(2026, 4, 3, 9, 20), lag=0) and not so("NQ=F", at(2026, 4, 3, 19, 0)) and so("ZN=F", at(2026, 4, 3, 8, 0))
       and not so("NQ=F", at(2025, 4, 17, 20, 0)) and not so("NQ=F", at(2025, 4, 18, 9, 0)) and not so("GC=F", at(2026, 4, 3, 9, 0)) and server.market_day("NQ=F", at(2026, 4, 3, 8, 0)) == {"early": 555} and server.market_day("CL=F", at(2026, 4, 3, 8, 0)) == {"holiday": "Good Friday"}
       and [y for y in range(2015, 2036) if server.futures_halt("ES=F", [d for d, n in server.us_holidays(y).items() if n == "Good Friday"][0]) == 555] == [2015, 2021, 2023, 2026, 2034])
+check("coin futures: no break at 17:00, open on Friday evening and on Sunday, shut on Saturday",
+      all(so(s, at(2026, 12, 15, 17, 30), lag=0) and so(s, at(2026, 12, 18, 17, 0), lag=0) and so(s, at(2026, 12, 18, 23, 59), lag=0) and not so(s, at(2026, 12, 19, 0, 0), lag=0) and not so(s, at(2026, 12, 19, 12, 0)) and not so(s, at(2026, 12, 19, 23, 59)) and so(s, at(2026, 12, 20, 0, 0), lag=0) and so(s, at(2026, 12, 20, 14, 5), lag=0) for s in ("BTC=F", "ETH=F", "MBT=F", "MET=F"))
+      and not any(so(s, at(*x), lag=0) for s in ("ES=F", "GC=F", "NG=F") for x in ((2026, 12, 15, 17, 30), (2026, 12, 18, 17, 0), (2026, 12, 20, 14, 5))))
+check("coin futures: Friday's last minutes are still arriving just after midnight; holidays as for the rest, and no Sunday before a Monday that is one",
+      so("BTC=F", at(2026, 12, 19, 0, 10)) and not so("BTC=F", at(2026, 12, 19, 0, 20)) and not so("BTC=F", at(2026, 12, 24, 19, 0)) and not so("BTC=F", at(2026, 12, 25, 12, 0)) and not so("BTC=F", at(2026, 12, 25, 19, 0)) and not so("BTC=F", at(2026, 12, 26, 0, 10)) and so("BTC=F", at(2026, 12, 27, 3, 0))
+      and not so("BTC=F", at(2028, 12, 24, 12, 0)) and not so("BTC=F", at(2028, 12, 24, 19, 0)) and so("BTC=F", at(2028, 12, 25, 18, 5)))
+wk_ = lambda y, m, d, hh=0, mi=0: int(datetime(y, m, d, hh, mi, tzinfo=ZoneInfo("UTC")).timestamp())  # a wall-clock time
+check("a future's trade date begins at 18:00 the evening before; a weekend's trades are Monday's",
+      [server.trade_day(wk_(2026, 12, *x)) for x in ((17, 17, 59), (17, 18, 0), (18, 17, 59), (18, 18, 0), (19, 12, 0), (20, 14, 5), (20, 18, 0), (21, 17, 59), (21, 18, 0))] == [wk_(2026, 12, d) for d in (17, 18, 18, 21, 21, 21, 21, 21, 22)]
+      and server.trade_day_start(wk_(2026, 12, 21)) == wk_(2026, 12, 18, 18) and server.trade_day_start(wk_(2026, 12, 22)) == wk_(2026, 12, 21, 18))
 dec24 = int(datetime(2026, 12, 24, tzinfo=ZoneInfo("UTC")).timestamp())
 check("a daily bar's close: the US calendar for a US stock, the market's own close for a stock elsewhere",
       server.day_close_sec(dec24, "SPY") == 13 * 3600 and server.day_close_sec(dec24) == 13 * 3600 and server.day_close_sec(dec24, "7203.T") == 930 * 60 and server.day_close_sec(dec24, "HSBA.L") == 990 * 60 and server.day_close_sec(dec24 - 86400, "SPY") == 16 * 3600)
 wall_ny = server._wall_fn("America/New_York"); u_before, u_after = int(datetime(2026, 3, 8, 5, 30, tzinfo=ZoneInfo("UTC")).timestamp()), int(datetime(2026, 3, 8, 8, 0, tzinfo=ZoneInfo("UTC")).timestamp())
 check("wall clock: right on both sides of a clock change inside one UTC day", wall_ny(u_before) == u_before - 18000 and wall_ny(u_after) == u_after - 14400)
+cc_ = [int(datetime(2026, 11, 1, h, tzinfo=ZoneInfo("UTC")).timestamp()) for h in (4, 5, 6, 7, 22, 23)]  # a coin future trades across it: 00:00, 01:00 EDT, 01:00, 02:00, 17:00, 18:00 EST
+cd_ = {"chart": {"error": None, "result": [{"meta": {"exchangeTimezoneName": "America/New_York", "instrumentType": "FUTURE", "regularMarketTime": cc_[-1] + 1800}, "timestamp": cc_, "indicators": {"quote": [{k: [1.0 + i for i in range(6)] for k in ("open", "high", "low", "close")} | {"volume": [5] * 6}]}}]}} if sys.version_info >= (3, 9) else None
+check("a coin future's bars stand at their own hour on the Sunday the clocks change", [(t % 86400) // 3600 for t in server.parse_chart(cd_, "BTC=F", "1h")["t"]][-3:] == [2, 17, 18], str([(t % 86400) // 3600 for t in server.parse_chart(cd_, "BTC=F", "1h")["t"]]))
 md = server.market_day
 check("market day: the holiday's name or the early close, for US stocks and futures only",
       md("SPY", at(2026, 12, 25, 10, 0)) == {"holiday": "Christmas"} and md("SPY", at(2026, 12, 24, 10, 0)) == {"early": 780} and md("NQ=F", at(2026, 12, 24, 10, 0)) == {"early": 795} and md("CL=F", at(2026, 9, 7, 10, 0)) == {"early": 870}
@@ -147,6 +160,11 @@ check("daily: today's bar is updated, not duplicated", len(od["t"]) == 2 and od[
 stale = mk([t10 - 300, t10, t10 + 300], [20010, 20020, 20020], vols=[10, 10, 0], asof=utc(t10 + 900))
 os_ = server.splice_live(stale, prox, "NQ=F", "5m", "xyz:XYZ100", utc(t10 + 15 * 60) - 30)
 check("restated zero-volume rows are replaced by the projection", os_["live"]["from"] == t10 + 300 and os_["c"][2] != 20020 and os_["t"].count(t10 + 300) == 1)
+# ... but the first row of a session has volume 0 too, and that one did trade (BTC=F, Tuesday 2026-12-22, 17:45)
+w17_ = int(datetime(2026, 12, 22, 17, tzinfo=ZoneInfo("UTC")).timestamp())
+first_ = {"symbol": "BTC=F", "tf": "1h", "t": [w17_ - 7200, w17_ - 3600, w17_], "o": [49000.0, 48950.0, 48890.0], "h": [49100.0, 49000.0, 49385.0], "l": [48900.0, 48850.0, 47860.0], "c": [48950.0, 48900.0, 48265.0], "v": [900, 700, 0], "meta": {"tz": "America/New_York", "type": "FUTURE", "asof": w17_ + 5 * 3600 + 2040}}
+fp_ = server.splice_live(first_, [(w17_ + 5 * 3600 + 60 * k, *([48500.0 + k] * 4)) for k in range(-70, 46)], "BTC=F", "1h", "BTC", w17_ + 5 * 3600 + 45 * 60)
+check("the first row of a session, volume 0 although it traded, keeps its open, high and low", fp_["t"] == first_["t"] and (fp_["o"][-1], fp_["h"][-1], fp_["l"][-1]) == (48890.0, 49385.0, 47860.0) and fp_["live"]["partial"] and fp_["live"]["anchor"] == w17_ + 2040 and fp_["c"][-1] != 48265.0, str((fp_["o"][-1], fp_["h"][-1], fp_["l"][-1], fp_["c"][-1], fp_["live"]["anchor"] - w17_)))
 # nothing to scale from -> the delayed bars are returned as they are
 check("no proxy candle at the anchor: data is left alone", server.splice_live(bars5, [(utc(t10 + 3600), 1, 1, 1, 1)], "NQ=F", "5m", "xyz:XYZ100", utc(t10 + 4000), anchor) is bars5 and server.splice_live(bars5, [], "NQ=F", "5m", "x", 0) is bars5)
 # estimates are only made for minutes the market is open (17:00-18:00 ET is the daily break)
@@ -171,7 +189,15 @@ mins, last_real = server.stock_minutes(c16, 100.0, [PX(c16, 100.5), PX(c16 + 60,
 by = {m[0]: m for m in mins}
 check("real extended-hours prints are kept as they are", by[c16][4] == 100.5 and not by[c16][6] and by[c16 + 1800][4] == 101.5 and not by[c16 + 1800][6])
 check("the minute right after a print is not estimated", c16 + 120 not in by and c16 + 180 in by and by[c16 + 180][6])
-check("a gap is projected from the print before it", abs(by[c16 + 600][4] - 100.6 * pc[c16 + 600] / pc[c16 + 60]) < 1e-9)
+r0 = 100.6 / pc[c16 + 60]                                             # the scale after 16:01's print,
+q = 101.5 / (r0 * {r[0]: r[1] for r in prx}[c16 + 1800])              # and what 16:30's makes of it
+line = lambda t: r0 * (1 + (q - 1) * (t - (c16 + 120)) / 1680)
+check("a gap is projected from the print before it, at a scale that goes to the next print's in a straight line",
+      all(abs(by[t][4] - pc[t] * line(t + 60)) < 1e-9 and abs(by[t][1] - (pc[t] - 0.1) * line(t)) < 1e-9 for t in range(c16 + 180, c16 + 1800, 60)) and abs(q - 1) > 0.004, str(q))
+check("... so no step is left at that print", abs(by[c16 + 1740][4] - by[c16 + 1800][1]) < 1e-9 and all(by[t][3] <= min(by[t][1], by[t][4]) and by[t][2] >= max(by[t][1], by[t][4]) for t in range(c16 + 180, c16 + 1800, 60)))
+gone, _ = server.stock_minutes(c16, 100.0, [PX(c16 + 60, 100.6), PX(c16 + 1800, 101.5)], [r for r in prx if r[0] != c16 + 1800], c16 + 1900)
+none, _ = server.stock_minutes(c16, 100.0, [PX(c16 + 60, 100.6), PX(c16 + 1800, 101.5)], [r for r in prx if r[0] < c16 + 1500], c16 + 1900)
+check("... a proxy quiet in that very minute is read just before it; one quiet for longer says nothing", abs(gone[-2][4] - 101.5) < 1e-9 and gone[-2][0] == c16 + 1740 and abs({m[0]: m for m in none}[c16 + 600][4] - r0 * pc[c16 + 600]) < 1e-9)
 check("each real print re-anchors the estimate", abs(by[c16 + 2100][4] - 101.5 * pc[c16 + 2100] / pc[c16 + 1800]) < 1e-9 and last_real == c16 + 1860)
 check("estimates carry no volume", all(m[5] == 0 for m in mins if m[6]) and mins[-1][0] == c16 + 2400)
 m2, lr2 = server.stock_minutes(c16, 100.0, [], prx, c16 + 600)
@@ -190,12 +216,189 @@ check("bars holding a real print are not marked as estimates", le["est"] == [[c1
 check("newest value and change base are reported", le["price"] == oe["c"][-1] and le["base"] == 100.0 and le["isEst"] and le["src"] == "xyz:NVDA" and le["anchor"] == c16 + 1860 and le["anchorAge"] == 2400 + 20 - 1860)
 check("an estimate carries its scale, so the page can move it with each live trade: the last real print over the proxy then",
       abs(le["ratio"] - 101.5 / pc[c16 + 1800]) < 1e-6 and abs(le["ratio"] * pc[c16 + 2400] - by[c16 + 2400][4]) < 1e-4, str(le.get("ratio")))
+# the official close (100.4), which the last bar of each timeframe misses by its own amount
+off_ = lambda c, last, **kw: {**rth, "c": [99.8, c], "meta": {**rth["meta"], "last": last}, **kw}
+none_ = {k: [] for k in "tohlcv"}
+o5_, o1_ = (server.splice_ext(d, none_, pu, d["tf"], "xyz:NVDA", utc(c16 + 2400) + 20) for d in (off_(100.0, 100.4), off_(100.1, 100.4, tf="1m", t=[c16 - 120, c16 - 60])))
+check("the change and, before the first print, the estimate are against the official close, the same on every timeframe",
+      o5_["live"]["base"] == o1_["live"]["base"] == 100.4 and o5_["live"]["price"] == o1_["live"]["price"] and abs(o5_["live"]["price"] - 100.4 * pc[c16 + 2400] / pc[c16 - 60]) < 1e-3 and o5_["c"][1] == 100.0)
+check("... a stated price far from the last bar is of another unit, and a daily bar is the official close itself",
+      server.official_close(off_(100.0, 50.2)) == 100.0 and server.official_close(off_(100.0, None)) == 100.0 and server.official_close(off_(100.0, 100.4, tf="1d")) == 100.0 and server.official_close(rth) == 100.0)
+check("... which every series has from the provider", server.parse_chart({"chart": {"result": [{"meta": {"regularMarketTime": 123, "regularMarketPrice": 100.40000152587891, "exchangeTimezoneName": "America/New_York"}, "timestamp": ts[:2], "indicators": {"quote": [{"open": [1, 1], "high": [1, 1], "low": [1, 1], "close": [1, 1], "volume": [1, 1]}]}}]}}, "X", "5m")["meta"]["last"] == 100.4)
 od2 = server.splice_ext({**rth, "tf": "1d", "t": [c16 - 86400 - 16 * 3600, c16 - 16 * 3600], "a": [1, 2]}, extd, pu, "1d", "xyz:NVDA", utc(c16 + 2400) + 20)
 check("a daily bar is the regular session: bars unchanged, indicated price added", od2["c"] == [99.8, 100.0] and od2["live"]["from"] is None and od2["live"]["price"] == le["price"] and od2["live"]["bars"] == 0 and "a" in od2)
 on = server.splice_ext(rth, extd, [], "5m", None, utc(c16 + 2400) + 20)
 check("without a proxy only real prints are added, flagged as real", on["live"]["src"] is None and on["live"]["est"] == [] and not on["live"]["isEst"] and on["live"]["bars"] == 2 and on["t"][-1] == c16 + 1800 and "ratio" not in on["live"])
+ends_real = [server.splice_ext(d_, extd, p_, d_["tf"], "xyz:NVDA", utc(c16 + 1800) + 30)["live"] for d_, p_ in ((rth, pu), ({**rth, "tf": "1d", "t": [c16 - 86400 - 16 * 3600, c16 - 16 * 3600]}, pu), (rth, [r for r in pu if r[0] < utc(c16 + 1500)]))]
+check("a chart that ends with a real print says what scale it sets, so that the page goes on from it with the proxy's trades",
+      all(not x["isEst"] and x["price"] == 101.5 and x["anchorAge"] == 0 for x in ends_real) and all(x["src"] == "xyz:NVDA" and abs(x["ratio"] - 101.5 / pc[c16 + 1800]) < 1e-6 for x in ends_real[:2]), str(ends_real))
+check("... not one from a proxy that had been quiet for three minutes", "ratio" not in ends_real[2])
 check("nothing after the close yet: data is returned as it is", server.splice_ext(rth, {k: [] for k in "tohlcv"}, [], "5m", None, utc(c16 + 30)) is rth)
 check("a print in the minute still forming is not dated in the future", server.splice_ext(rth, extd, [], "5m", None, utc(c16 + 1800) + 10)["live"]["anchorAge"] == 0)
+# ── prints outside regular hours that were not the market's price ──
+def mins_of(closes, start, step=60, symbol="SPY", **at_):  # one flat minute per close; at_: {"i3": (o, h, l, c)} replaces minute 3
+    r = [(start + step * i, *(at_.get(f"i{i}") or (c, c, c, c)), 0) for i, c in enumerate(closes)]
+    return {"symbol": symbol, "tf": "1m", **{k: [x[j] for x in r] for j, k in enumerate("tohlcv")}, "meta": {"tz": "America/New_York", "type": "ETF"}}
+flat_ = [735.0, 735.1, 734.9, 735.2, 735.0, 735.1, 735.0, 734.8, 735.1, 735.0]
+bad_ = mins_of([*flat_[:5], 699.0, *flat_[5:]], c16)
+cl_ = server.drop_bad_prints(bad_)
+check("a minute whose close stands apart from the minutes before and after it is left out", cl_["c"] == flat_ and len(cl_["t"]) == 10 and c16 + 300 not in cl_["t"] and len(bad_["t"]) == 11)
+two_ = server.drop_bad_prints(mins_of([*flat_[:5], 711.5, 711.5, *flat_[5:]], c16))
+check("... two in a row as well", two_["c"] == flat_)
+low_ = server.drop_bad_prints(mins_of(flat_, c16, i5=(735.1, 735.2, 695.6, 735.1), i7=(699.0, 735.0, 699.0, 734.8)))
+check("a good minute with one such trade in it keeps its close and loses the spike", low_["c"] == flat_ and low_["l"][5] == 735.1 and low_["h"][5] == 735.2 and (low_["o"][7], low_["h"][7], low_["l"][7]) == (734.8, 735.0, 734.8), str([low_[k][5:8] for k in "ohl"]))
+jump_ = [100.0, 100.1, 100.0, 99.9, 100.0, 92.0, 91.6, 92.3, 92.1, 91.9]
+check("a real jump, confirmed by the minutes after it, stays", server.drop_bad_prints(mins_of(jump_, c16))["c"] == jump_)
+check("... its first minute waits for the next print, and stays from then on", server.drop_bad_prints(mins_of(jump_[:6], c16))["c"] == jump_[:5] and server.drop_bad_prints(mins_of(jump_[:7], c16))["c"] == jump_[:7])
+day17_ = t10 - t10 % 86400  # 2026-11-17, a Tuesday
+check("the regular session is never touched, up to its close", server.drop_bad_prints(mins_of([*flat_[:5], 699.0, *flat_[5:]], day17_ + 14 * 3600))["c"][5] == 699.0
+      and server.drop_bad_prints(mins_of([*flat_[:5], 699.0, *flat_[5:]], day17_ + 16 * 3600 - 360))["c"][5] == 699.0 and server.drop_bad_prints(mins_of([*flat_[:5], 699.0, *flat_[5:]], day17_ + 16 * 3600 - 300))["c"] == flat_)
+check("few prints to judge by: a step of 1.5% stays, one of 3% does not", server.drop_bad_prints(mins_of([50, 50, 50.75, 50], c16, 600))["c"] == [50, 50, 50.75, 50] and server.drop_bad_prints(mins_of([50, 50, 51.5, 50], c16, 600))["c"] == [50, 50, 50])
+tick_ = [3.86, 3.87, 3.85, 3.87, 3.86, 3.91, 3.86, 3.85, 3.87, 3.86]
+check("where the prints themselves are 0.3% apart, one 1.3% away is ordinary", server.drop_bad_prints(mins_of(tick_, c16))["c"] == tick_)
+check("a print with nothing near it, or prints hours apart, are all there is: kept", server.drop_bad_prints(mins_of([50.0], c16))["c"] == [50.0] and server.drop_bad_prints(mins_of([50, 60, 50], c16, 3700))["c"] == [50, 60, 50])
+ear_ = [100.0, 100.1, 100.0, 99.9, 100.0, 112.0, 108.0, 111.0, 107.0]
+check("a jump that does not land on one price shows from its second print on", [server.drop_bad_prints(mins_of(ear_[:n], c16))["c"][-1] for n in (6, 7, 8, 9)] == [100.0, 108.0, 111.0, 107.0], str([server.drop_bad_prints(mins_of(ear_[:n], c16))["c"][-1] for n in (6, 7, 8, 9)]))
+check("... one print up and the next one down say nothing", server.drop_bad_prints(mins_of([*ear_[:5], 112.0, 89.0], c16))["c"] == ear_[:5])
+check("... nor does one far off after a print that had not moved", server.drop_bad_prints(mins_of([100.0, 100.01, 99.99, 100.0, 99.95, 95.1], c16))["c"][-1] == 99.95)
+eve_ = lambda last, *more: (lambda a, b: {**a, **{k: a[k] + b[k] for k in "tohlcv"}})(mins_of([100.0, 100.1, 100.0, 99.9, 100.0, last], c16 + 4 * 3600 - 360), mins_of(list(more), c16 + 12 * 3600))
+check("an evening's last print that jumped alone is held, and comes back once the morning's prints bear it out", server.drop_bad_prints(eve_(110.0))["c"][-1] == 100.0 and server.drop_bad_prints(eve_(110.0, 110.5, 110.4))["c"][-3:] == [110.0, 110.5, 110.4])
+check("... or stays out if they do not", server.drop_bad_prints(eve_(110.0, 100.5, 100.4))["c"][-3:] == [100.0, 100.5, 100.4])
+lone_ = mins_of([49.03, 49.68, 49.7], c16 + 600); lone_ = {**lone_, **{k: lone_[k] + x for k, x in zip("tohlcv", ([c16 + 3 * 3600, c16 + 12 * 3600, c16 + 12 * 3600 + 60], *([[49.25, 52.49, 52.52]] * 4), [0, 0, 0]))}}
+check("... but a print with none in the hour before it is not judged by the next morning's", server.drop_bad_prints(lone_)["c"] == [49.03, 49.68, 49.7, 49.25, 52.49, 52.52])
+real_hj0_ = server._http_json
+try:
+    server._http_json = lambda url, payload=None: doc([utc(t) for t in bad_["t"]], [[c, c, c, c, 0] for c in bad_["c"]])
+    check("the extended-hours series is read through it; the regular one-minute series is not", server._fetch_yahoo("SPY", "x1m")["c"] == flat_ and 699.0 in server._fetch_yahoo("SPY", "1m")["c"])
+finally:
+    server._http_json = real_hj0_
+# the hour after midnight UTC: the provider lists a coin's finished day without a price and puts that day's
+# range on the new one (Bitcoin, 2026-12-28 00:05 UTC, as it was)
+D28_ = 1798416000; H_ = 3600
+def typed_(d, kind): d["chart"]["result"][0]["meta"]["instrumentType"] = kind; return d
+btcd_ = lambda: typed_(doc([D28_ - 3 * 86400, D28_ - 2 * 86400, D28_ - 86400, D28_], [[49187.5, 50651.16, 49085.5, 49856.13, 26154965306], [49856.13, 50077.01, 48647.77, 49297.64, 15459813232], [None] * 5, [49297.46, 50261.99, 48962.83, 49107.97, 16235960320]], tz="UTC"), "CRYPTOCURRENCY")
+hrs_ = lambda n=26: typed_(doc([D28_ - 86400 + H_ * k for k in range(n)], [[49303.85 if k == 0 else 49229.94 if k == 24 else 49200, 50301.78 if k == 9 else 49234.11 if k == 24 else 49250, 48908.97 if k == 15 else 49100.95 if k >= 24 else 49150, 49159.79 if k == 23 else 49139.26 if k == 24 else 49210, 0] for k in range(n)], tz="UTC"), "CRYPTOCURRENCY")
+real_hj1_ = server._http_json
+def provider_(daily, hourly):
+    seen = []
+    def ask(url, *a, **k):
+        seen.append("1h" if "interval=1h" in url or "interval=60m" in url else "1d")
+        x = (hourly if seen[-1] == "1h" else daily)()
+        if isinstance(x, Exception): raise x
+        return x
+    server._http_json = ask
+    return seen
+try:
+    seen_ = provider_(btcd_, hrs_); m_ = server._fetch_yahoo("BTC-USD", "1d")
+    check("a coin's blank day is rebuilt from its hours: yesterday's close is the one the change is against", m_["t"][-3:] == [D28_ - 2 * 86400, D28_ - 86400, D28_] and m_["c"][-3:] == [49297.64, 49159.79, 49107.97] and seen_ == ["1d", "1h"], str(m_["c"]))
+    check("... with its own open, high and low, and the new day has only its own", [m_[k][-2] for k in "ohl"] == [49303.85, 50301.78, 48908.97] and [m_[k][-1] for k in "ohl"] == [49229.94, 49250.0, 49100.95] and all(len(m_[k]) == 4 for k in "tohlcv"), str([m_[k][-2:] for k in "ohl"]))
+    check("... and is named as rebuilt, so that a build does not take its close for the provider's", m_["meta"]["rebuilt"] == [D28_ - 86400])
+    def short_():  # the finished day's hours stop at 21:00
+        d = hrs_(); r = d["chart"]["result"][0]; keep = [i for i, t in enumerate(r["timestamp"]) if not D28_ - 2 * H_ <= t < D28_]
+        r["timestamp"] = [r["timestamp"][i] for i in keep]; q = r["indicators"]["quote"][0]
+        for k in q: q[k] = [q[k][i] for i in keep]
+        return d
+    provider_(btcd_, short_); m_ = server._fetch_yahoo("BTC-USD", "1d")
+    check("... not from hours that stop before the day's end", len(m_["t"]) == 3 and "rebuilt" not in m_["meta"] and m_["c"][-2] == 49297.64)
+    provider_(btcd_, lambda: RuntimeError("down")); m_ = server._fetch_yahoo("BTC-USD", "1d")
+    check("... when the hours cannot be read the series stays as given", m_["c"] == [49856.13, 49297.64, 49107.97])
+    provider_(btcd_, lambda: hrs_(24)); m_ = server._fetch_yahoo("BTC-USD", "1d")
+    check("... as when they do not reach the new day yet", len(m_["t"]) == 3 and m_["o"][-1] == 49297.46)
+    whole_ = lambda: typed_(doc([D28_ - 2 * 86400, D28_ - 86400, D28_], [[1, 2, 1, 2, 5], [2, 3, 2, 3, 5], [3, 4, 3, 4, 5]], tz="UTC"), "CRYPTOCURRENCY")
+    seen_ = provider_(whole_, hrs_); server._fetch_yahoo("BTC-USD", "1d")
+    check("a series without a gap costs no second request", seen_ == ["1d"])
+    fxd_ = lambda: typed_(doc([D28_ - 4 * 86400, D28_ - 3 * 86400, D28_], [[1.0673, 1.0690, 1.0660, 1.0675, 0], [1.0696, 1.0701, 1.0690, None, 0], [1.0696, 1.0703, 1.0690, 1.0702, 0]], tz="Europe/London"), "CURRENCY")
+    fxh_ = lambda: typed_(doc([D28_ - 3 * 86400 + H_ * k for k in range(22)] + [D28_], [[1.0676, 1.0699, 1.0672, 1.0698, 0]] * 22 + [[1.0698, 1.0702, 1.0697, 1.0702, 0]], tz="Europe/London"), "CURRENCY")
+    provider_(fxd_, fxh_); m_ = server._fetch_yahoo("EURUSD=X", "1d")
+    check("a currency's blank Friday likewise; the weekend between is not a gap", m_["t"] == [D28_ - 4 * 86400, D28_ - 3 * 86400, D28_] and m_["c"] == [1.0675, 1.0698, 1.0702] and m_["o"][-1] == 1.0698, str((m_["t"], m_["c"])))
+    seen_ = provider_(lambda: typed_(fxd_(), "EQUITY"), fxh_); server._fetch_yahoo("T", "1d")
+    check("a stock's days are left alone", seen_ == ["1d"])
+finally:
+    server._http_json = real_hj1_
+# a continuous future on the day it changes contract (natural gas and Brent, 2026-12-28 00:03 UTC)
+D23_, D24_, LIVE_ = 1798416000 - 5 * 86400 + 18000, 1798416000 - 4 * 86400 + 18000, 1798416180
+def fut_(rows, name="", exch="NYM"):
+    d = doc([D23_, D24_, LIVE_], [[o, max(o, c), min(o, c), c, 9] for o, c in rows]); d["chart"]["result"][0]["meta"].update({"instrumentType": "FUTURE", "shortName": name, "exchangeName": exch}); return d
+gas_ = {"NG=F": fut_([(3.537, 3.543), (3.536, 3.444), (3.017, 2.991)], "Natural Gas Feb 27"), "NGF27.NYM": fut_([(3.537, 3.543), (3.536, 3.444), (3.275, 3.248)]), "NGG27.NYM": fut_([(3.165, 3.181), (3.181, 3.125), (3.017, 2.993)]),
+        "BZ=F": fut_([(93.87, 90.65), (90.49, 90.8), (88.4, 87.36)], "Brent Crude Oil Last Day Financ"), "BZG27.NYM": fut_([(93.87, 90.65), (90.49, 90.8), (90.66, 89.88)]), "BZH27.NYM": fut_([(91.45, 88.45), (88.24, 88.22), (88.4, 87.36)]),
+        "ES=F": fut_([(7400, 7441.5), (7440, 7494.25), (7490, 7468.5)], "E-Mini S&P 500 Mar 27", "CME"), "ESH27.CME": fut_([(7400, 7441.5), (7440, 7494.25), (7490, 7468.5)])}
+real_hj2_, real_wait_, real_look_ = server._http_json, server.CONTRACT_WAIT, dict(server._lookups)
+import io, urllib.error, urllib.parse
+def fresh_():
+    server._contracts.clear(); server._own_closes.clear(); server._lookups.update(until=0.0, failed=0, refused=0); seen_.clear()
+try:
+    seen_, sick_ = [], {}  # what was asked for; contract -> the error it answers with
+    def http_error_(code, body=None):
+        e = urllib.error.HTTPError("u", code, "x", None, io.BytesIO(b"")); e.doc = body; return e
+    def gas_http_(url, *a, **k):
+        name = urllib.parse.unquote(url.split("/chart/")[1].split("?")[0]); seen_.append(name)
+        if name in sick_ or (not name.endswith("=F") and "*" in sick_):
+            x = sick_.get(name) or sick_["*"]; x = x() if callable(x) else x
+            if isinstance(x, Exception): raise x
+        if name not in gas_: raise http_error_(404, {"chart": {"result": None, "error": {"code": "Not Found", "description": "No data found, symbol may be delisted"}}})
+        return gas_[name]
+    server._http_json = gas_http_; fresh_()
+    g_ = server._fetch_yahoo("NG=F", "1d")
+    check("a future that has changed contract is measured against the new contract's own previous close", g_["meta"].get("prev") == {"t": 1798416000, "c": 3.125} and g_["c"] == [3.543, 3.444, 2.991] and seen_ == ["NG=F", "NGG27.NYM"], str((g_["meta"].get("prev"), seen_)))
+    seen_.clear(); g_ = server._fetch_yahoo("NG=F", "1d")
+    check("... the answer holds for that bar: the next read asks for nothing more", g_["meta"]["prev"]["c"] == 3.125 and seen_ == ["NG=F"], str(seen_))
+    server._own_closes["NG=F"] = (*server._own_closes["NG=F"][:2], 0.0, 3.0); seen_.clear(); g_ = server._fetch_yahoo("NG=F", "1d")
+    check("... an hour later it is asked again, from the same contract", g_["meta"]["prev"]["c"] == 3.125 and seen_ == ["NG=F", "NGG27.NYM"])
+    fresh_(); server._contracts["NG=F"] = "NGF27.NYM"; g_ = server._fetch_yahoo("NG=F", "1d")
+    check("... and once its newest bar is another contract's, that one is looked for", g_["meta"]["prev"]["c"] == 3.125 and server._contracts["NG=F"] == "NGG27.NYM" and seen_ == ["NG=F", "NGF27.NYM", "NGG27.NYM"], str(seen_))
+    fresh_(); g_ = server._fetch_yahoo("BZ=F", "1d")
+    check("... one whose name says no month is found among the next ones, the nearest first", g_["meta"].get("prev") == {"t": 1798416000, "c": 88.22} and server._contracts["BZ=F"] == "BZH27.NYM" and seen_ == ["BZ=F", "BZZ26.NYM", "BZF27.NYM", "BZG27.NYM", "BZH27.NYM"], str(seen_))
+    fresh_(); g_ = server._fetch_yahoo("ES=F", "1d")
+    check("... and one that has not changed is left alone", "prev" not in g_["meta"] and server._contracts["ES=F"] == "ESH27.CME")
+    fresh_(); feb_, gas_["NG=F"] = gas_["NG=F"], fut_([(3.537, 3.543), (3.536, 3.444), (3.275, 3.248)], "Natural Gas Jan 27"); a_ = server._fetch_yahoo("NG=F", "1d"); gas_["NG=F"] = feb_; g_ = server._fetch_yahoo("NG=F", "1d")
+    check("... what was found for January's bar does not stand for February's of the same date", "prev" not in a_["meta"] and g_["meta"].get("prev") == {"t": 1798416000, "c": 3.125}, str((a_["meta"].get("prev"), g_["meta"].get("prev"))))
+    k_ = server._own_closes["NG=F"]; server._own_closes["NG=F"] = (k_[0] - 86400, k_[1], k_[2], 3.0)
+    check("... nor what was found for the day before, had it opened at the same price", server._fetch_yahoo("NG=F", "1d")["meta"]["prev"]["c"] == 3.125)
+    fresh_(); server._fetch_yahoo("NG=F", "1h"); server._fetch_yahoo("BZH27.NYM", "1d")
+    check("... only the daily series of a continuous future asks", seen_ == ["NG=F", "BZH27.NYM"])
+    fresh_(); gone_ = gas_.pop("NGG27.NYM"); g_ = server._fetch_yahoo("NG=F", "1d"); n_ = len(seen_); server._fetch_yahoo("NG=F", "1d")
+    check("... when no contract has that bar the series is as it was, and that is remembered too", "prev" not in g_["meta"] and g_["c"][-1] == 2.991 and "NG=F" not in server._contracts and n_ == 8 and len(seen_) == 9 and server._lookups["until"] == 0, str((n_, len(seen_))))
+    gas_["NGG27.NYM"] = gone_
+    # a provider that refuses or does not answer: the bars come all the same, and it is left alone for a while
+    fresh_(); sick_["*"] = lambda: http_error_(429); got_ = [server._fetch_yahoo(x, "1d") for x in ("NG=F", "BZ=F", "ES=F", "NG=F")]
+    check("contract refused: one request, not seven for every future; the bars are there", seen_ == ["NG=F", "NGG27.NYM", "BZ=F", "ES=F", "NG=F"] and all(x["c"] and "prev" not in x["meta"] for x in got_) and server._lookups["refused"] == 1, str(seen_))
+    sick_.clear(); server._lookups["until"] = 0.0; g_ = server._fetch_yahoo("NG=F", "1d")
+    check("... and asked again after the pause", g_["meta"]["prev"]["c"] == 3.125)
+    server._own_closes["NG=F"] = (*server._own_closes["NG=F"][:2], 0.0, 3.125); sick_["*"] = lambda: http_error_(429)
+    check("... what was known before stands meanwhile", server._fetch_yahoo("NG=F", "1d")["meta"]["prev"]["c"] == 3.125 and server._lookups["until"] > server.time.time() and server._fetch_yahoo("NG=F", "1d")["meta"]["prev"]["c"] == 3.125)
+    fresh_(); sick_["*"] = lambda: TimeoutError("timed out"); [server._fetch_yahoo(x, "1d") for x in ("NG=F", "BZ=F")]; a_ = server._lookups["until"]; server._fetch_yahoo("ES=F", "1d"); b_ = server._lookups["until"]; server._fetch_yahoo("NG=F", "1d")
+    check("contracts that do not answer, or answer 503: a pause after the third in a row", a_ == 0 and b_ > server.time.time() and seen_ == ["NG=F", "NGG27.NYM", "BZ=F", "BZZ26.NYM", "ES=F", "ESH27.CME", "NG=F"], str(seen_))
+    fresh_(); sick_["*"] = lambda: http_error_(503, {"chart": {"result": None, "error": {}}}); server._fetch_yahoo("NG=F", "1d"); sick_.clear(); server._fetch_yahoo("ES=F", "1d")
+    check("... an answer in between starts the count again", server._lookups["failed"] == 0 and server._lookups["refused"] == 0)
+    fresh_(); sick_["NGG27.NYM"] = lambda: TimeoutError("timed out")
+    for n_ in ("NGG27.NYM", "NGZ26.NYM") * 3:
+        try: server._contract_days("NG=F", n_)
+        except Exception: pass
+    check("... 'no such contract' is an answer too", server._lookups["until"] == 0 and server._lookups["failed"] == 0); sick_.clear()
+    # slow: the bars do not wait for it, and its answer serves the next read
+    import threading
+    fresh_(); server.CONTRACT_WAIT, gate_ = 0.05, threading.Event(); sick_["NGG27.NYM"] = lambda: gate_.wait(5) and None; a_ = server.time.time(); g_ = server._fetch_yahoo("NG=F", "1d"); b_ = server.time.time() - a_
+    gate_.set()
+    for _ in range(200):
+        if "NG=F" in server._own_closes: break
+        server.time.sleep(0.01)
+    seen_.clear(); h_ = server._fetch_yahoo("NG=F", "1d")
+    check("a slow contract holds the bars up for a moment only, and its answer is there for the next read", b_ < 1 and "prev" not in g_["meta"] and h_["meta"].get("prev") == {"t": 1798416000, "c": 3.125} and seen_ == ["NG=F"], str((round(b_, 2), seen_)))
+    seen_.clear(); server._find_own_close("NG=F", ["NGG27.NYM"], *server._own_closes["NG=F"][:2], g_["t"][-2])
+    check("... a second search for it, still waiting for its turn, then asks nothing", seen_ == [])
+    # a coin future over a weekend (as read on Sunday 2026-12-27): every trade since Friday evening is in Monday's bar
+    sick_.clear(); fresh_()
+    SUN_ = lambda hh, mi=0: int(at(2026, 12, 27, hh, mi).timestamp())
+    def btc_(stamp, last): x = fut_([(47000, 47165), (47200, 49375), (49500, last)], "Bitcoin Futures Dec 26", "CME"); r = x["chart"]["result"][0]; r["timestamp"][-1] = stamp; r["meta"]["regularMarketTime"] = stamp; return x
+    prox_ = [(SUN_(13, 40) + 60 * k, *([49000 + k] * 4)) for k in range(300)]
+    for stamp, now_, name in ((SUN_(13, 55), SUN_(14, 5), "Sunday afternoon"), (SUN_(17, 55), SUN_(18, 5), "just after 18:00 on Sunday")):
+        b_ = server.parse_chart(btc_(stamp, 49800), "BTC=F", "1d"); l_ = server.splice_live(b_, prox_, "BTC=F", "1d", "BTC", now_)
+        check(f"coin future, {name}: one bar, dated Monday, its change against Thursday's close", b_["t"][-2:] == [dec24, dec24 + 4 * 86400] and l_["t"] == b_["t"] and l_["live"]["partial"] and l_["c"][-2] == 49375 and l_["c"][-1] != 49800 and l_["live"]["anchor"] == wall_ny(stamp), str((l_["t"], l_["c"], l_.get("live"))))
+    fri_ = int(at(2026, 12, 18, 17, 20).timestamp()); w_ = wk_(2026, 12, 18)
+    d_ = {"symbol": "BTC=F", "tf": "1d", "t": [w_ - 86400, w_], "v": [5, 5], "meta": {"tz": "America/New_York", "asof": fri_}}
+    check("coin future: trades after 17:00 are still in the day's bar; another future's day is over then", server.live_anchor(d_, "1d") == (1, w_ + 17 * 3600 + 1200) and server.live_anchor({**d_, "symbol": "ES=F"}, "1d") == (1, w_ + 17 * 3600))
+finally:
+    server._http_json, server.CONTRACT_WAIT = real_hj2_, real_wait_; fresh_(); server._lookups.update(real_look_)
 # hours
 check("regular session for estimates starts at 09:30, extended hours 04:00-20:00 on weekdays", not so("NVDA", at(2026, 11, 17, 9, 27), lag=0) and so("NVDA", at(2026, 11, 17, 9, 27)) and so("NVDA", at(2026, 11, 17, 9, 30), lag=0) and server.extended_hours(at(2026, 11, 17, 4, 0)) and server.extended_hours(at(2026, 11, 17, 19, 59)) and not server.extended_hours(at(2026, 11, 17, 20, 0)) and not server.extended_hours(sat) and not server.extended_hours(at(2026, 11, 17, 3, 59)))
 check("stock proxies: same-name perps plus the index and metal ETFs, no futures roots", server.STOCK_PROXY["NVDA"] == "xyz:NVDA" and server.STOCK_PROXY["SPY"] == "xyz:SP500" and server.STOCK_PROXY["QQQ"] == "xyz:XYZ100" and "CL" not in server.STOCK_PROXY and "GOLD" not in server.STOCK_PROXY and "IBM" not in server.STOCK_PROXY and len(server.STOCK_PROXY) == 42)
@@ -267,6 +470,8 @@ row = snap.pack_row(pd_)
 check("pack row: a year of closes as day gaps", row["d0"] + sum(row["dd"]) == days[-1] and len(row["c"]) == len(row["dd"]) + 1 and row["c"][-1] == pd_["c"][-1] and row["d0"] >= days[-1] - 375 and days[len(days) - len(row["c"]) - 1] < days[-1] - 375 and row["f"] == 42)
 nn = len(days); want = sum(pd_["c"][i] * pd_["v"][i] for i in range(nn - 21, nn - 1)) / 20
 check("pack row: dollar volume of the 20 bars before the newest", row["dv"] == int(want + 0.5))
+roll_ = lambda t: {**pd_, "meta": {"type": "FUTURE", "prev": {"t": t, "c": 12.5}}}
+check("pack row: the close a future's newest bar is measured against goes with it, one kept for another bar does not", snap.pack_row(roll_(pd_["t"][-1]))["pv"] == 12.5 and "pv" not in snap.pack_row(roll_(pd_["t"][-2])) and "pv" not in snap.pack_row(pd_))
 check("pack row: a one-bar series does not divide by zero", snap.pack_row({"t": [86400], "c": [5.0], "v": [9], "meta": {"type": "ETF"}})["dv"] == 0)
 check("pack row: crypto volume is already dollars; indexes, futures and currencies have no dollar figure", snap.pack_row({**pd_, "meta": {"type": "CRYPTOCURRENCY"}})["dv"] == int(sum(pd_["v"][nn - 21:nn - 1]) / 20 + 0.5) and all(snap.pack_row({**pd_, "meta": {"type": k}})["dv"] == 0 for k in ("INDEX", "FUTURE", "CURRENCY", "")) and snap.pack_row({k: pd_[k] for k in "tcv"})["dv"] == 0)
 thu = ets(2026, 11, 26, 16, 7); wed16 = ets(2026, 11, 25, 16, 0)
@@ -288,6 +493,11 @@ split = dser(range(118, 142), [(10 + i) / 2 for i in range(18, 39)] + [24, 25, 2
 check("join: a split (every shared close restated) means fetch it whole", snap.join_series(old, split) is None)
 divd = dser(range(118, 142), [10 + i for i in range(18, 39)] + [48.5, 50, 51], adj=[(10 + i) * 0.99 for i in range(18, 39)] + [48.5, 50, 51])
 check("join: a dividend (adjustment restated) means fetch it whole", snap.join_series(old, divd) is None)
+_k = len(new["t"]) // 2; _off = {**old, "c": [c * 1.0005 if t == new["t"][_k] else c for t, c in zip(old["t"], old["c"])]}; _off.pop("a", None)
+_new = {k: v for k, v in new.items() if k != "a"}
+check("join: a day put together from hourly bars may differ from the provider's own; the provider's is kept", new["t"][_k] in old["t"][:-1] and snap.join_series(_off, _new) is None
+      and (lambda x: x is not None and x["c"][x["t"].index(new["t"][_k])] == new["c"][_k] and "rebuilt" not in x["meta"])(snap.join_series({**_off, "meta": {**_off.get("meta", {}), "rebuilt": [new["t"][_k]]}}, _new)))
+check("join: ... whichever side names it", snap.join_series(_off, {**_new, "meta": {**_new["meta"], "rebuilt": [new["t"][_k]]}}) is not None)
 check("join: needs three shared days, and both sides", snap.join_series(old, dser(range(138, 145), [48, 49, 50, 51, 52, 53, 54])) is None and snap.join_series(dser([], []), new) is None and snap.join_series(old, dser([], [])) is None)
 oldadj = dser(range(100, 140), [10 + i for i in range(40)], adj=[(10 + i) * 0.98 for i in range(10)] + [10 + i for i in range(10, 40)])
 ja = snap.join_series(oldadj, new)
@@ -540,9 +750,9 @@ try:
     def warmed(sym, tf, is_open):
         server._side, server.session_open = Side_(), lambda *a, **k: is_open
         server.warm(sym, tf); return sorted(server._side.jobs)
-    check("warm: a shut stock's extended prints and proxy, a trading future's minutes and proxy, otherwise nothing",
-          warmed("nvda", "5m", False) == [("get_bars", "NVDA"), ("proxy_minutes", "xyz:NVDA")] and warmed("NVDA", "1d", False) == [("get_bars", "NVDA"), ("proxy_tail", "xyz:NVDA")] and warmed("NVDA", "5m", True) == []
-          and warmed("NQ=F", "5m", True) == [("get_bars", "NQ=F"), ("proxy_minutes", "xyz:XYZ100")] and warmed("NQ=F", "1m", True) == [("proxy_minutes", "xyz:XYZ100")] and warmed("NQ=F", "5m", False) == [] and warmed("KO", "5m", False) == [])
+    check("warm: a stock's official days, a shut one's extended prints and proxy, a trading future's minutes and proxy, otherwise nothing",
+          warmed("nvda", "5m", False) == [("get_bars", "NVDA"), ("get_bars", "NVDA"), ("proxy_minutes", "xyz:NVDA")] and warmed("NVDA", "1d", False) == [("get_bars", "NVDA"), ("proxy_tail", "xyz:NVDA")] and warmed("NVDA", "5m", True) == [("get_bars", "NVDA")] and warmed("^GSPC", "5m", True) == []
+          and warmed("NQ=F", "5m", True) == [("get_bars", "NQ=F"), ("proxy_minutes", "xyz:XYZ100")] and warmed("NQ=F", "1m", True) == [("proxy_minutes", "xyz:XYZ100")] and warmed("NQ=F", "5m", False) == [] and warmed("KO", "5m", False) == [("get_bars", "KO")] and warmed("KO", "1d", False) == [])
 finally:
     server._side, server.session_open, server.extended_hours = real_side, real_open_, real_ext_
 lc_ = lambda *a: datetime.fromtimestamp(server.us_last_close(at(*a).timestamp()), server.ET).strftime("%m-%d %H:%M")
@@ -557,8 +767,7 @@ check("metrics: a proxy nobody asks for any more is not reported; one still aske
       "xyz:DEAD" in coins and "xyz:OLD" not in coins and server.M_PROXY.values[("xyz:DEAD",)] > 3000, str(coins))
 for k_ in ("xyz:OLD", "xyz:DEAD"): server._proxy_cache.pop(k_); server._proxy_asked.pop(k_)
 # the endpoint, on a real local server
-from http.server import ThreadingHTTPServer
-srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler); port = srv.server_address[1]
+srv = server.Server(("127.0.0.1", 0), server.Handler); port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 # straight to the local server: the default opener would send 127.0.0.1 through http_proxy / HTTP_PROXY if one is set
 _direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -567,7 +776,29 @@ get("/api/health").read()
 try: get("/api/nope")
 except urllib.error.HTTPError as e: e.read()
 r = get("/metrics"); body = r.read().decode(); ctype = r.headers.get("Content-Type")
+# a page closed while its bars are on their way; and a provider that hangs up on the server
+import io, socket, struct
+bars_real, err_real, answered = server.get_bars, sys.stderr, lambda: {k[1]: v for k, v in server.M_HTTP.values.items() if k[0] == "bars"}
+arrived, closed = threading.Event(), threading.Event()
+def slow(sym, tf): arrived.set(); closed.wait(5); return {"symbol": sym, "tf": tf, "t": list(range(10 ** 6)), "meta": {}}
+def cut_off(sym, tf): raise ConnectionResetError(54, "Connection reset by peer")
+before = dict(answered()); sys.stderr = io.StringIO()
+try:
+    server.get_bars = slow; sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(b"GET /api/bars?symbol=GONE&tf=1d&live=0 HTTP/1.1\r\nHost: x\r\n\r\n"); arrived.wait(5)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)); sock.close(); closed.set()
+    for _ in range(500):
+        if answered() != before: break
+        time.sleep(0.01)
+    time.sleep(0.1); left, said = dict(answered()), sys.stderr.getvalue()
+    server.get_bars = cut_off
+    try: get("/api/bars?symbol=CUT&tf=1d&live=0"); told = None
+    except urllib.error.HTTPError as e: told = (e.code, json.loads(e.read()))
+finally:
+    server.get_bars, sys.stderr = bars_real, err_real
 srv.shutdown()
+check("a page closed before its answer is out: no error dump, and no 502 in the log or the metrics", "Traceback" not in said and " 502 " not in said and left != before and {k: v for k, v in left.items() if str(k) == "502"} == {k: v for k, v in before.items() if str(k) == "502"}, said[:300] + str((before, left)))
+check("... while a provider that hangs up is still answered with what happened", told is not None and told[0] == 502 and "reset" in told[1]["error"], str(told))
 fams, smp, errs = parse_exposition(body)
 names = {n for n, _, _ in smp}
 check("metrics endpoint: valid exposition format with the right content type", not errs and ctype.startswith("text/plain; version=0.0.4"), str(errs[:3]) + " " + str(ctype))
@@ -856,6 +1087,7 @@ class Clock_:  # server.time for a moment: a fixed time(), everything else the r
     def time(self): return self.t
     def __getattr__(self, n): return getattr(time, n)
 real_time_, real_so_, real_gb_, real_pm_, real_cache_, real_ttl_, real_fy_, real_fh_ = server.time, server.session_open, server.get_bars, server.proxy_minutes, server.CACHE, server._ttl, server._fetch_yahoo, server._fetch_hl
+calendar_utc_ = lambda y, mo, d, h, m: (date(y, mo, d).toordinal() - 719163) * 86400 + h * 3600 + m * 60
 B10 = 1794927600 - 5 * 3600   # Tuesday 2026-11-17 10:00 ET as wall-clock seconds (t10 above is 15:00 on that scale)
 A16 = B10 + 6 * 3600           # 16:00, the regular close
 try:
@@ -901,6 +1133,13 @@ try:
     server.get_bars = lambda s, tf: {**ex_, "fetched": 0}
     server.proxy_minutes = lambda coin, start: asked_.append(start) or []
     oa = server._add_live(h1)
+    # Tokyo 16:00, half an hour after its close: the only thing printed since is the closing auction, which is no after-hours trade
+    abroad_, jst_ = [], (B10 // 86400) * 86400
+    server.get_bars = lambda s, tf: abroad_.append(s) or {**ex_, "fetched": 0}
+    server.time = Clock_(jst_ + 7 * 3600)  # (16:00 in Tokyo)
+    toyota = {**h1, "symbol": "7203.T", "tf": "5m", "t": [jst_ + 15 * 3600 + 1200, jst_ + 15 * 3600 + 1500], "meta": {"tz": "Asia/Tokyo", "type": "EQUITY"}}
+    check("a stock abroad has no after-hours value: its bars are returned as they are, and nothing is read for one", server._add_live(toyota) is toyota and not abroad_, str(abroad_))
+    server.time, server.get_bars = Clock_(utc(A16 + 47 * 60)), lambda s, tf: {**ex_, "fetched": 0}
     check("hourly chart: the proxy is read from the close (16:00), not from half an hour after it", asked_ == [utc(A16) - 300] and oa["t"][-1] == A16, str(asked_))
 
     # 2. an old 1-minute anchor (the last good copy after a failed read) must not widen a real bar
@@ -949,6 +1188,75 @@ try:
     wk = fill_at(T1650 + 4 * 86400 - 5 * 3600); n_wk = len(asked_)   # Saturday noon
     check("futures: once the feed has caught up, and at the weekend, the proxy is not asked at all", late_out is late and n_late == 0 and wk is late and n_wk == 0)
     server.get_bars, server.proxy_minutes = real_gb_, real_pm_
+
+    # 4d. the morning of a split: the day's minutes are in the new unit, the daily copy is from before it was worked into the history
+    D0_ = B10 - 10 * 3600; pre_ = D0_ + 86400 + 4 * 3600   # Wednesday 04:00
+    day_ = lambda c, at: {"symbol": "KO", "tf": "1d", "t": [D0_ - 86400, D0_], "o": [c, c], "h": [c, c], "l": [c, c], "c": [c, c], "v": [1, 1], "meta": {"tz": "America/New_York", "type": "EQUITY"}, "fetched": at}
+    def split_(k, daily, crash=1.0):   # the minutes: Tuesday's last hour at 71.1 / k, this morning at 69.8 / k
+        t_ = [D0_ + 15 * 3600 + 60 * i for i in range(60)] + [pre_ + 60 * i for i in range(3)]; c_ = [71.1 / k] * 60 + [69.8 / k * crash] * 3; read_ = []
+        def bars_(s, tf):
+            if tf == "x1m": return {"symbol": s, "tf": tf, "t": t_, **{q: c_ for q in "ohlc"}, "v": [100] * 63, "meta": {"tz": "America/New_York", "type": "EQUITY"}, "fetched": server.time.time()}
+            read_.append(server._mem.get((s, tf), (1.0,))[0]); return daily
+        server.get_bars = bars_; o_ = server._add_live(day_(71.1, server.time.time() - 900)); return o_, read_
+    server.time = Clock_(utc(pre_ + 200))
+    try:
+        new_ = day_(35.55, server.time.time())
+        o1_, r1_ = split_(2, new_); check("a split overnight: the daily history is read again and the morning's price measured in one unit", r1_ == [0.0] and abs(o1_["live"]["price"] / o1_["live"]["base"] - 69.8 / 71.1) < 1e-6, str((r1_, o1_.get("live"))))
+        o2_, _ = split_(2, day_(71.1, server.time.time())); check("... no change is given while the history does not know of it", "live" not in o2_, str(o2_.get("live")))
+        o3_, r3_ = split_(1, new_, crash=0.4); check("... and a stock that really falls 60% overnight is shown", r3_ == [] and abs(o3_["live"]["price"] - 27.92) < 1e-6, str(o3_.get("live")))
+    finally:
+        server.get_bars, server.time = real_gb_, real_time_; server._mem.pop(("KO", "1d"), None)
+
+    # 4e. a stock that has not traded yet since the open keeps the pre-market's last price
+    thin_ = {**day_(60.0, 0), "symbol": "THIN", "meta": {"tz": "America/New_York", "type": "EQUITY", "asof": utc(D0_ + 16 * 3600 + 1)}}
+    server.get_bars = lambda s, tf: {"symbol": s, "tf": tf, "t": [D0_ + 86400 + 9 * 3600 + 720], **{q: [63.1] for q in "ohlc"}, "v": [100], "meta": {"tz": "America/New_York", "type": "EQUITY"}, "fetched": server.time.time()}
+    server.time = Clock_(utc(D0_ + 86400 + 9 * 3600 + 33 * 60))
+    try:
+        o4_ = server._add_live(thin_); o5_ = server._add_live({**thin_, "meta": {**thin_["meta"], "asof": server.time.time() - 5}}); o6_ = server._add_live({**thin_, "symbol": "NVDA"})
+        check("09:33, no trade yet: the pre-market's last price stays; with a trade, or a stand-in of its own, it goes", (o4_.get("live") or {}).get("price") == 63.1 and (o5_.get("live") or {}).get("kind") != "ext" and (o6_.get("live") or {}).get("kind") != "ext", str((o4_.get("live"), o5_.get("live"), o6_.get("live"))))
+    finally:
+        server.get_bars, server.time = real_gb_, real_time_
+    T14_ = B10 + 4 * 3600
+    edge_ = mk([T14_ - 300, T14_], [100, 101], asof=utc(T14_))
+    check("a copy whose newest trade falls on the first second of its bar reaches that second, not the bar's end", server.live_anchor(edge_, "5m") == (1, T14_), str(server.live_anchor(edge_, "5m")))
+
+    # 5. the Russell and Dow futures follow the prints of their funds
+    T11 = B10 + 3600   # 11:00
+    rty_ = {**mk([T11 - 600, T11 - 300, T11], [2100, 2100, 2100], asof=utc(T11 + 250)), "symbol": "RTY=F"}
+    iwm_ = {"symbol": "IWM", "tf": "x1m", "t": [T11 - 1800 + 60 * k for k in range(45)], "o": [210.0] * 45, "h": [210.0] * 35 + [212.1] * 10, "l": [210.0] * 45, "c": [210.0] * 35 + [212.1] * 10, "v": [0] * 45,
+            "meta": {"tz": "America/New_York", "type": "ETF"}, "fetched": utc(T11 + 14 * 60) - 9}   # the fund rises 1% at 11:05, last printed 11:14
+    asked_ = []
+    def fund_bars(s, tf):
+        asked_.append((s, tf))
+        if (s, tf) == ("IWM", "x1m"): return iwm_
+        raise RuntimeError("throttled")
+    server.time = Clock_(utc(T11 + 14 * 60)); server.get_bars = fund_bars
+    try:
+        r5_ = server._add_live(rty_); lr_ = r5_.get("live") or {}
+        check("a Russell future is filled from its fund's own prints, up to the minute", lr_.get("src") == "yh:IWM" and r5_["t"][-1] == T11 + 600 and abs(r5_["c"][-1] - 2121) < 1e-6 and r5_["c"][:2] == [2100, 2100] and ("IWM", "x1m") in asked_, str((r5_["t"][-1] - T11, r5_["c"][-1], lr_.get("src"))))
+        check("... dated by when those prints were read, so that newer ones move it on, and its age by the exchange's last trade", lr_["asof"] == iwm_["fetched"] and lr_["anchorAge"] == 14 * 60 - 250, str(lr_))
+        iwm_["t"] = [t - 1200 for t in iwm_["t"]]
+        check("... a fund that has not printed near the last trade (at night) gives no estimate: the delayed bars", server._add_live(rty_) is rty_)
+        # Friday 16:59, and the fund's prints up to 19:59; then Sunday evening, when the future trades again and the fund does not
+        F1655 = T11 + 3 * 86400 + 5 * 3600 + 55 * 60
+        fri_ = {**mk([F1655 - 600, F1655 - 300, F1655], [2100, 2100, 2100], asof=utc(F1655 + 210)), "symbol": "RTY=F"}   # last trade 16:58:30: the fund has a minute more
+        iwm_["t"] = [F1655 - 600 + 60 * k for k in range(195)]; iwm_["fetched"] = utc(F1655 + 3 * 3600 + 600)
+        for k_ in "ohlc": iwm_[k_] = [210.0] * 15 + [212.1] * 180
+        iwm_["v"] = [0] * 195
+        def fri_at(t):
+            server.time = Clock_(utc(t)); return server._add_live(fri_)
+        sun_ = [fri_at(F1655 + 2 * 86400 + m * 60) for m in (66, 180)]   # Sunday 18:01 and 19:55
+        check("... nor does Friday's last print of the fund on Sunday evening, when the future trades again and the fund does not", all(x is fri_ for x in sun_), str([(x.get("live") or {}).get("price") for x in sun_]))
+        server.time = Clock_(utc(F1655 + 11 * 60)); eve_ = server._add_live({**fri_, "meta": {**fri_["meta"], "asof": utc(F1655 + 10)}})
+        check("... in the minutes after Friday's close the last ones before it still count", (eve_.get("live") or {}).get("src") == "yh:IWM", str(eve_.get("live")))
+        mon_ = {**fri_, "t": [t + 3 * 86400 for t in fri_["t"]], "meta": {**fri_["meta"], "asof": utc(F1655 + 3 * 86400 + 290)}}
+        for k_ in "tohlcv": iwm_[k_] = [x + 3 * 86400 if k_ == "t" else x for x in iwm_[k_][:90]]   # up to 18:14
+        server.time = Clock_(utc(F1655 + 3 * 86400 + 80 * 60)); m18_ = server._add_live(mon_)   # Monday 18:15: the fund prints until 20:00
+        check("... and on a weekday evening the fund's prints after 18:00 do", (m18_.get("live") or {}).get("src") == "yh:IWM" and abs(m18_["c"][-1] - 2121) < 1e-6 and m18_["t"][-1] == F1655 + 3 * 86400 + 75 * 60, str((m18_["t"][-1] - F1655 - 3 * 86400, m18_["c"][-1])))
+    finally:
+        server.get_bars, server.time = real_gb_, real_time_
+    check("live stand-ins: the funds for the Russell and Dow, Hyperliquid's main markets for the coin futures", [server.LIVE_PROXY.get(s) for s in ("RTY=F", "M2K=F", "YM=F", "MYM=F", "BTC=F", "ETH=F", "NG=F", "HG=F")] == ["yh:IWM", "yh:IWM", "yh:DIA", "yh:DIA", "BTC", "ETH", None, None])
+
     jobs_ = Side_(); real_side2_, server._side = server._side, jobs_
     try:
         server.time = Clock_(utc(T1650 + 15 * 60)); server.warm("NQ=F", "5m"); j1705 = sorted(jobs_.jobs); jobs_.jobs = []
@@ -984,6 +1292,44 @@ try:
     server._fetch_yahoo = ser_
     check("cache: the symbol asked for is fetched and kept under its own name, and read back from disk", ask_("XYZ_SP500") == "XYZ_SP500" and js_.load(open(server._disk_path("XYZ_SP500", "1d")))["symbol"] == "XYZ_SP500" and js_.load(open(server._disk_path("XYZ:SP500", "1d")))["symbol"] == "XYZ:SP500"
           and (server._mem.pop(("XYZ:SP500", "1d")), setattr(server, "_fetch_hl", gone_), ask_("XYZ:SP500"))[2] == "XYZ:SP500")
+
+    # 4b. a session that has begun or ended since a copy was read: the copy says nothing about what came of it
+    TUE_ = (date(2026, 11, 17).toordinal() - 719163) * 86400
+    et_ = lambda h, m, s=0, day=TUE_: utc(day + h * 3600 + m * 60 + s)   # New York time that Tuesday, as UTC seconds
+    held_ = lambda at, last=TUE_ - 86400, **kw: (at, {"t": [last - 86400, last], "meta": {"tz": "America/New_York"}, **kw})
+    keep_ = lambda read, now, sym="KO", tf="1d", ttl=1800.0, **kw: server._keep(held_(read, **kw), ttl, sym, tf, now)
+    check("a copy from before the open is not served after it, nor one from before the close once the session is over; within one it lasts its time",
+          [keep_(et_(9, 5), et_(9, 31)), keep_(et_(9, 29, 50), et_(9, 30, 5), tf="5m", ttl=12.0), keep_(et_(16, 0, 40), et_(16, 1, 5), ttl=60.0, last=TUE_), keep_(et_(16, 19), et_(16, 21))] == [0.0] * 4
+          and keep_(et_(8, 0), et_(8, 25)) == 1800.0 and keep_(et_(11, 0), et_(11, 0, 50), ttl=60.0, last=TUE_) == 60.0 and keep_(et_(17, 0), et_(17, 25), last=TUE_) == 1800.0,
+          str([keep_(et_(9, 5), et_(9, 31)), keep_(et_(16, 19), et_(16, 21)), keep_(et_(8, 0), et_(8, 25))]))
+    check("in the first minutes of a session a daily series without today's bar is asked for again soon; one that has it, or a later hour, is not",
+          [keep_(et_(9, 36), et_(9, 36, 30), ttl=60.0), keep_(et_(9, 54), et_(9, 54, 30), ttl=60.0), keep_(et_(9, 36), et_(9, 36, 30), ttl=60.0, last=TUE_), keep_(et_(9, 56), et_(9, 56, 30), ttl=60.0), keep_(et_(9, 36), et_(9, 36, 30), ttl=12.0, tf="5m")] == [5.0, 5.0, 60.0, 60.0, 12.0],
+          str([keep_(et_(9, 36), et_(9, 36, 30), ttl=60.0), keep_(et_(9, 56), et_(9, 56, 30), ttl=60.0)]))
+    check("... a future's daily bar is another matter, and coins, perpetuals and extended-hours minutes keep no session at all",
+          keep_(et_(18, 5), et_(18, 5, 30), sym="NQ=F", ttl=60.0) == 60.0 and all(keep_(et_(9, 5), et_(9, 31), sym=s_, tf=t_) == 1800.0 for s_, t_ in (("BTC-USD", "1d"), ("XYZ:XYZ100", "1d"), ("KO", "x1m"))))
+    check("... a last good copy is asked for again after its own twenty seconds, session or none", keep_(et_(9, 29, 50), et_(9, 30, 5), stale=True) == server.STALE_RETRY)
+    reads_ = []; kept_, server._fetch_yahoo = server._fetch_yahoo, lambda s, tf: reads_.append(s) or {**ser_(s, tf), "meta": {"tz": "America/New_York"}, "fetched": server.time.time()}
+    try:  # the same through get_bars, at half an hour's ttl: 9:20 has the copy of 9:05, 9:30:05 has not; after a restart 9:32 has the file's of 9:30:05, and 16:05 not the one of 15:50
+        at_ = lambda u: (setattr(server, "time", Clock_(u)), server.get_bars("KEEP", "5m"), len(reads_))[2]
+        n_ = [at_(et_(9, 5)), at_(et_(9, 20)), at_(et_(9, 30, 5)), at_(et_(9, 31))]; server._mem.pop(("KEEP", "5m")); n_ += [at_(et_(9, 32)), at_(et_(15, 50))]; server._mem.pop(("KEEP", "5m")); n_.append(at_(et_(16, 5)))
+        check("... in the server's own cache, in memory and on disk", n_ == [1, 1, 2, 2, 2, 3, 4], str(n_))
+    finally:
+        server.time, server._fetch_yahoo = real_time_, kept_; server._mem.pop(("KEEP", "5m"), None)
+
+    # 4c. a market abroad whose hours are not known (Taipei): New York's clock does not say how long its copy lasts
+    check("a stock market abroad that is not in the table of hours is known for one", server.unknown_hours("2330.TW", "Asia/Taipei") and not any(server.unknown_hours(s_, z_) for s_, z_ in (("7203.T", "Asia/Tokyo"), ("KO", "America/New_York"), ("NQ=F", "America/New_York"), ("BTC-USD", "UTC"), ("EURUSD=X", "Europe/London"), ("2330.TW", None))))
+    class Wed_(datetime):
+        at_ = 0
+        @classmethod
+        def now(cls, tz=None): return datetime.fromtimestamp(cls.at_, tz)
+    kept_ = server.datetime, server._ttl; server.datetime, server._ttl = Wed_, real_ttl_
+    try:
+        server._mem[("2330.TW", "1d")] = (0.0, {**ser_("2330.TW", "1d"), "meta": {"tz": "Asia/Taipei"}})
+        Wed_.at_ = calendar_utc_(2026, 10, 21, 1, 10); server.time = Clock_(Wed_.at_); in_ = server._ttl("2330.TW", "1d")   # Wednesday 09:10 there, 21:10 on Tuesday in New York
+        Wed_.at_ = calendar_utc_(2026, 10, 24, 1, 10); server.time = Clock_(Wed_.at_); off_ = server._ttl("2330.TW", "1d")   # Saturday
+        check("... its copy is read again every minute on a weekday there, not every half hour", (in_, off_) == (60.0, 1800.0), str((in_, off_)))
+    finally:
+        server.datetime, server._ttl = kept_; server.time = real_time_; server._mem.pop(("2330.TW", "1d"), None)
 
     # 5. a last good copy is asked for again ~20 s later, whatever the ttl has become in between
     calls_ = []; ttl_ = [12.0]; fail_ = [False]

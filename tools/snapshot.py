@@ -249,11 +249,12 @@ def join_series(old: dict, new: dict, need: int = 3) -> dict | None:
     if not old.get("t") or not new.get("t"):
         return None
     at = {t: i for i, t in enumerate(old["t"])}
+    rebuilt = {t for d in (old, new) for t in (d.get("meta") or {}).get("rebuilt") or ()}  # days put together from hourly bars (server.fill_blank_days)
     adj = lambda d, i: (d["a"][i] if d.get("a") else d["c"][i]) / d["c"][i]
     shared = 0
     for j, t in enumerate(new["t"][:-1]):
         i = at.get(t)
-        if i is None or i == len(old["t"]) - 1:
+        if i is None or i == len(old["t"]) - 1 or t in rebuilt:
             continue
         a, b = old["c"][i], new["c"][j]
         if abs(a - b) > 1e-6 * max(1.0, abs(b)) or abs(adj(old, i) - adj(new, j)) > adj_tolerance(old["a"][i] if old.get("a") else a) * max(1.0, abs(adj(new, j))):
@@ -477,7 +478,9 @@ def pack_row(d: dict, fx: dict | None = None) -> dict:
     lo = max(0, n - 21)
     per = (lambda i: c[i] * v[i]) if kind in server.STOCK_TYPES else (lambda i: v[i]) if kind == "CRYPTOCURRENCY" else (lambda i: 0)
     dv = sum(per(i) for i in range(lo, n - 1)) / max(1, n - 1 - lo) * rate
-    return {"d0": days[0], "dd": [days[i] - days[i - 1] for i in range(1, len(days))], "c": c[k:], "dv": int(dv + 0.5), "f": d.get("fetched", 0)}
+    prev = (d.get("meta") or {}).get("prev")  # a future that has just changed contract (server.own_close)
+    return {"d0": days[0], "dd": [days[i] - days[i - 1] for i in range(1, len(days))], "c": c[k:], "dv": int(dv + 0.5), "f": d.get("fetched", 0),
+            **({"pv": prev["c"]} if prev and prev["t"] == t[-1] else {})}
 
 
 # ───────────────────────── fetching ─────────────────────────
@@ -494,6 +497,7 @@ class Build:
         self.t0 = time.time()
         self.lock = threading.Lock()
         self.throttled = 0
+        self.refused = server._lookups["refused"]  # of those, the ones met while looking up futures' contracts (see yahoo)
         self.info: dict[str, dict] = {}   # symbol -> catalog entry
         self.state: dict[str, int] = {}   # "SYM|tf" -> when that extended series was fetched
         self.pack: dict[str, dict] = {}
@@ -504,10 +508,27 @@ class Build:
     def path(self, tf: str, symbol: str) -> str:
         return os.path.join(self.out, "data", tf, safe(symbol) + SERIES_EXT)
 
+    def beside(self, symbol: str):
+        """Reads another series of a symbol as last published, for server.put_right: no request to the provider."""
+        def read(tf):
+            try:
+                return self.previous_series(tf, symbol)
+            except Unreachable:
+                return None
+        return read
+
     def yahoo(self, symbol: str, tf: str, rng: str | None = None, tries: int = 4) -> dict:
         for k in range(tries):
             try:
-                return server._fetch_yahoo(symbol, tf, rng)
+                d = server._fetch_yahoo(symbol, tf, rng)
+                with self.lock:  # a future is read whole though its contract was refused (server.own_close): that counts too
+                    n = server._lookups["refused"]
+                    self.throttled, self.refused = self.throttled + n - self.refused, n
+                try:
+                    server.put_right(d, self.beside(symbol))
+                except Exception as e:
+                    self.notes.append(f"{symbol} {tf}: bars left as the provider gave them: {e!r}")
+                return d
             except Exception as e:
                 msg = str(e)
                 if "429" in msg:
@@ -643,7 +664,7 @@ class Build:
                 d = spliced
             if tf == "1m" and d["meta"].get("type") in server.STOCK_TYPES:
                 try:
-                    self.ext_prints(symbol, d["t"][-1])
+                    self.ext_prints(symbol, d["t"])
                 except Exception as e:
                     self.notes.append(f"no extended-hours prints for {symbol}: {e}")
             self.write(d, 1, KEEP[tf], True)
@@ -667,11 +688,15 @@ class Build:
                 return symbol, tf, f"kept the published copy ({e})"
             return symbol, tf, f"failed: {str(e) or e.__class__.__name__}"
 
-    def ext_prints(self, symbol: str, after: int):
-        """Pre-market and after-hours prints since the last regular bar, for stocks. Small: only
-        the stretch the page has to continue past the close."""
+    def ext_prints(self, symbol: str, regular: list):
+        """Pre-market and after-hours prints since the last regular bar (`regular`: when those start), for
+        stocks. Small: only the stretch the page has to continue past the close. A fund that a future's
+        estimate moves with (server.LIVE_PROXY) also keeps the half hour before its newest session: for ten
+        minutes after the open the delayed future still ends in there, and is scaled at its last print."""
         d = self.yahoo(symbol, "x1m")
-        rows = [i for i, t in enumerate(d["t"]) if t > after]
+        after, first = regular[-1], next(t for t in regular if t // 86400 == regular[-1] // 86400)
+        lead = first - 1800 if "yh:" + symbol in server.LIVE_PROXY.values() else first
+        rows = [i for i, t in enumerate(d["t"]) if t > after or lead <= t < first]
         slim = {"symbol": symbol, "tf": "x1m", **{col: [d[col][i] for i in rows] for col in "tohlcv"}, "meta": d["meta"], "fetched": d.get("fetched", 0)}
         self.put("x1m", symbol, slim)
         with self.lock:

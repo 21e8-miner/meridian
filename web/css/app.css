@@ -171,7 +171,7 @@ canvas.plot { width: 100%; display: block; }
 .ind-list h4 { grid-column: 1 / -1; margin: 10px 0 2px; }
 .ind-list button { text-align: left; border-color: transparent; background: transparent; padding: 4px 8px; display: flex; justify-content: space-between; gap: 8px; }
 .ind-list button:hover { background: var(--panel2); } .ind-list button small { color: var(--muted); }
-.ctx-menu { position: fixed; z-index: 120; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 10px 30px rgba(0,0,0,.4); padding: 4px; min-width: 200px; }
+.ctx-menu { max-height: calc(100vh - 16px); overflow-y: auto; position: fixed; z-index: 120; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 10px 30px rgba(0,0,0,.4); padding: 4px; min-width: 200px; }
 .ctx-menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 5px 10px; border-radius: 4px; }
 .ctx-menu button:hover { background: var(--panel2); } .ctx-menu .sep { height: 1px; background: var(--line); margin: 4px 0; }
 .ctx-menu label { display: flex; gap: 8px; align-items: center; padding: 4px 10px; cursor: pointer; border-radius: 4px; } .ctx-menu label:hover { background: var(--panel2); }

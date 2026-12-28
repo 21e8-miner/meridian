@@ -176,6 +176,55 @@ try {
       const [S4, w4] = await page('old-anchor', old, U(W(14, 14))), r4 = await S4.bars('NQ=F', '5m');
       check('an old 1-minute copy: the 14:00 bar keeps its low, the fill starts at the chart\'s own last print, and two hours of the live market are not asked for',
         r4.live && r4.live.anchor === W(14, 4) + 10 && Math.min(...r4.l) >= 19990 && r4.t[2] === W(14, 0) && hl(w4).every((x) => Number(x.split(':').pop()) >= U(W(13, 0))), JSON.stringify([r4.l.slice(0, 3), r4.live && r4.live.anchor, hl(w4)]));
+      // the Russell future on its fund's published prints: the session's minutes and those after the close are two files
+      const etf = (sym, tf, t, c, fetched) => ({ symbol: sym, tf, t, o: c, h: c, l: c, c, v: t.map(() => 1), meta: { tz: 'America/New_York', type: 'ETF' }, fetched });
+      const small = (at0) => (w) => { w.live = { 'RTY=F': 'yh:IWM' }; w.rows = [{ symbol: 'RTY=F', tfs: ['5m'], tier: 1 }, { symbol: 'IWM', tfs: ['1m', 'x1m'], tier: 1 }];
+        w.main.files['5m/RTY=F'] = { ...fut([at0 - 600, at0 - 300, at0], [2100, 2100, 2100], U(at0 + 240) + 10), symbol: 'RTY=F' };
+        const mins = Array.from({ length: 40 }, (_, k) => at0 - 1500 + 60 * k), px = mins.map((t) => (t < at0 + 300 ? 210 : 212.1)), cut = mins.findIndex((t) => t >= W(16, 0)), k = cut < 0 ? 40 : cut;
+        w.main.files['1m/IWM'] = etf('IWM', '1m', mins.slice(0, k), px.slice(0, k), U(at0 + 840) - 20); w.main.files['x1m/IWM'] = etf('IWM', 'x1m', mins.slice(k), px.slice(k), U(at0 + 840)); };
+      const [S7, w7] = await page('fund', small(W(11, 0)), U(W(11, 50))), r7 = await S7.bars('RTY=F', '5m');
+      check('a Russell future on the shared page: filled from its fund\'s published prints to the time of the build, without asking Hyperliquid',
+        r7.live && r7.live.src === 'yh:IWM' && r7.t[r7.t.length - 1] === W(11, 10) && Math.abs(r7.c[r7.c.length - 1] - 2121) < 1e-6 && hl(w7).length === 0 && r7.live.asof === U(W(11, 14)) - 20 && r7.live.anchorAge === 46 * 60 - 10, JSON.stringify([r7.t.slice(3).map((t) => (t - W(11, 0)) / 60), r7.live]));
+      const [S8] = await page('fund-after', small(W(15, 55)), U(W(16, 12))), r8 = await S8.bars('RTY=F', '5m');
+      check('... after 16:00 from the prints after the close, joined to the session\'s', r8.live && r8.t[r8.t.length - 1] === W(16, 5) && Math.abs(r8.c[r8.c.length - 1] - 2121) < 1e-6, JSON.stringify([r8.t.slice(3).map((t) => (t - W(15, 55)) / 60), r8.live && r8.live.price]));
+      // Friday 16:59 and the fund's prints up to 19:59, seen on Sunday evening: the future trades again, the fund does not
+      const week = (d, n = 195) => (w) => { const F = W(16, 55) + d * 86400, mins = Array.from({ length: n }, (_, k) => F - 600 + 60 * k); // (n: up to 19:59)
+        w.live = { 'RTY=F': 'yh:IWM' }; w.rows = [{ symbol: 'RTY=F', tfs: ['5m'], tier: 1 }, { symbol: 'IWM', tfs: ['1m', 'x1m'], tier: 1 }];
+        w.main.files['5m/RTY=F'] = { ...fut([F - 600, F - 300, F], [2100, 2100, 2100], U(F + 210)), symbol: 'RTY=F', fetched: U(F + 4 * 3600) }; // (its last trade 16:58:30: the fund has a minute more)
+        w.main.files['1m/IWM'] = etf('IWM', '1m', [], [], U(F + 4 * 3600)); w.main.files['x1m/IWM'] = etf('IWM', 'x1m', mins, mins.map((t) => (t < F + 300 ? 210 : 212.1)), U(F + 3 * 3600 + 600)); };
+      const sun = []; for (const m of [66, 180]) { const [S] = await page('fund-sunday' + m, week(3), U(W(16, 55) + 5 * 86400 + m * 60)); sun.push(await S.bars('RTY=F', '5m')); }
+      check('... Friday\'s last print of the fund is no estimate on Sunday evening, when the future trades again and the fund does not', sun.every((r) => !r.live && r.t.length === 3 && r.c[2] === 2100), JSON.stringify(sun.map((r) => r.live && r.live.price)));
+      const [S8b] = await page('fund-evening', week(1, 90), U(W(16, 55) + 86400 + 80 * 60)), r8b = await S8b.bars('RTY=F', '5m');
+      check('... on a weekday evening its prints after 18:00 are', r8b.live && r8b.t[r8b.t.length - 1] === W(18, 10) + 86400 && Math.abs(r8b.c[r8b.c.length - 1] - 2121) < 1e-6, JSON.stringify([r8b.t.length, r8b.live]));
+      // ... in the first minutes after the open: the delayed future still ends before it, where the session's file has nothing of today
+      const open = (lead) => (w) => { w.live = { 'RTY=F': 'yh:IWM' }; w.rows = [{ symbol: 'RTY=F', tfs: ['5m'], tier: 1 }, { symbol: 'IWM', tfs: ['1m', 'x1m', '5m'], tier: 1 }];
+        w.main.files['5m/RTY=F'] = { ...fut([W(9, 10), W(9, 15), W(9, 20)], [2100, 2100, 2100], U(W(9, 21)) + 10), symbol: 'RTY=F' };
+        const yday = Array.from({ length: 10 }, (_, k) => W(15, 50) - 86400 + 60 * k), pre = Array.from({ length: 30 }, (_, k) => W(9, 0) + 60 * k);
+        w.main.files['1m/IWM'] = etf('IWM', '1m', [...yday, W(9, 30), W(9, 31)], [...yday.map(() => 208), 212.1, 212.1], U(W(9, 32)));
+        w.main.files['x1m/IWM'] = lead ? etf('IWM', 'x1m', pre, pre.map((t) => (t < W(9, 25) ? 210 : 212.1)), U(W(9, 32))) : etf('IWM', 'x1m', [], [], U(W(9, 32))); };
+      const [S9] = await page('fund-open', open(true), U(W(9, 40))), r9 = await S9.bars('RTY=F', '5m');
+      check('... and from the half hour before the open, which the build keeps for it, until the future\'s own bars have caught up', r9.live && r9.t.slice(2).join() === [W(9, 20), W(9, 25), W(9, 30)].join() && r9.c[2] === 2100 && Math.abs(r9.c[4] - 2121) < 1e-6, JSON.stringify([r9.t.map((t) => (t - W(9, 0)) / 60), r9.c]));
+      const [S10] = await page('fund-open-without', open(false), U(W(9, 40))), r10 = await S10.bars('RTY=F', '5m');
+      check('... (without it the only price to scale from is yesterday\'s)', !r10.live || Math.abs(r10.c[r10.c.length - 1] - 2121) > 1, JSON.stringify([r10.t.length, r10.c]));
+      // the fund's own chart does not show that half hour
+      const own = (w) => { w.rows = [{ symbol: 'IWM', tfs: ['5m', 'x1m'], tier: 1 }]; w.main.files['5m/IWM'] = etf('IWM', '5m', [W(15, 50), W(15, 55)], [212, 212], U(W(16, 5)));
+        w.main.files['x1m/IWM'] = etf('IWM', 'x1m', [W(9, 0), W(9, 29), W(16, 1), W(16, 6)], [205, 206, 213, 214], U(W(16, 7))); };
+      const [S11] = await page('fund-own', own, U(W(16, 12))), r11 = await S11.bars('IWM', '5m');
+      check('... which the fund\'s own chart after the close leaves out', r11.t.join() === [W(15, 50), W(15, 55), W(16, 0), W(16, 5)].join() && r11.c.join() === '212,212,213,214' && Math.min(...r11.l) === 212, JSON.stringify([r11.t.map((t) => (t - W(16, 0)) / 60), r11.c]));
+      const j = S11.joinMinutes(etf('A', '1m', [100, 400], [1, 2]), etf('A', 'x1m', [40, 100, 460], [7, 8, 9]));
+      check('two files of minutes are joined by time, the session\'s own first', j.t.join() === '40,100,400,460' && j.c.join() === '7,1,2,9' && j.v.length === 4);
+      // CME's bitcoin future at the weekend: 2026-11-20 is a Friday
+      const btc = (tf, ts, closes, asof, read) => (w) => { w.live = { 'BTC=F': 'BTC' }; w.rows = [{ symbol: 'BTC=F', tfs: [tf], tier: 1 }]; w.main.files[tf + '/BTC=F'] = { ...fut(ts, closes, asof, tf), symbol: 'BTC=F', fetched: read };
+        w.hl = (q) => candles(q.startTime / 1000, 5000, (k) => [90000 + k, 90001 + k, 89999 + k, 90000 + k]).filter((c) => c.t <= Date.now()); };
+      const FRI = W(0) + 3 * 86400, SAT = FRI + 86400, SUN = SAT + 86400, MON = SUN + 86400, late5 = [FRI + 85200, FRI + 85500]; // bars of 23:40 and 23:45
+      const [T1, v1] = await page('btc-sat', btc('5m', late5, [90000, 90000], U(FRI + 85600), U(SAT + 41000)), U(SAT + 43200)), b1 = await T1.bars('BTC=F', '5m');
+      const [T2] = await page('btc-sat-early', btc('5m', late5, [90000, 90000], U(FRI + 85600), U(FRI + 86100)), U(SAT + 43200)), b2 = await T2.bars('BTC=F', '5m');
+      check('bitcoin future, Saturday: a copy read after the feed had stopped is all there is, however early a thin market\'s last trade', !b1.live && b1.t.length === 2 && hl(v1).length === 0, JSON.stringify([b1.t.length, !!b1.live, hl(v1)]));
+      check('... one read before that is filled to the end of Friday', b2.live && b2.t.join() === [...late5, FRI + 85800, FRI + 86100].join(), JSON.stringify(b2.t.map((t) => (t - FRI) / 60)));
+      const [T3] = await page('btc-sun', btc('1d', [W(0) + 2 * 86400, MON], [89000, 90500], U(SUN + 14 * 3600 - 300), U(SUN + 14 * 3600)), U(SUN + 14 * 3600 + 300)), b3 = await T3.bars('BTC=F', '1d');
+      check('... on Sunday it is open, and its trades are in Monday\'s bar', b3.live && b3.live.partial && b3.t.join() === [W(0) + 2 * 86400, MON].join() && b3.c[1] !== 90500, JSON.stringify([b3.t.map((t) => (t - FRI) / 86400), b3.c]));
+      const [T4] = await page('btc-sun-eve', btc('1d', [W(0) + 2 * 86400, MON], [89000, 90500], U(SUN + 18 * 3600 - 300), U(SUN + 18 * 3600)), U(SUN + 18 * 3600 + 300)), b4 = await T4.bars('BTC=F', '1d');
+      check('... as they still are after 18:00', b4.live && b4.t.length === 2 && b4.t[1] === MON, JSON.stringify(b4.t.map((t) => (t - FRI) / 86400)));
       // an hourly stock chart after the close: the provider's last hourly bar starts at 15:30 and holds half an hour
       const hourly = (prints) => (w) => { w.stocks = { NVDA: 'xyz:NVDA' }; w.rows = [{ symbol: 'NVDA', tfs: ['1h', 'x1m'], tier: 1 }];
         w.main.files['1h/NVDA'] = { symbol: 'NVDA', tf: '1h', t: [W(14, 30), W(15, 30)], o: [99.5, 99.8], h: [100, 100.2], l: [99.4, 99.7], c: [99.8, 100], v: [500, 900], meta: { tz: 'America/New_York', type: 'EQUITY' }, fetched: 1 };
@@ -185,6 +234,21 @@ try {
       check('hourly stock chart after the close: the prints from 16:00 to 16:30 are on it, in a bar that starts at 16:00', r5.t.join() === [W(14, 30), W(15, 30), W(16, 0)].join() && r5.h[2] === 112.1 && r5.v[2] === 305000 && r5.h[1] === 100.2 && r5.live.from === W(16, 0), JSON.stringify([r5.t.map((t) => (t - W(16, 0)) / 60), r5.h, r5.v]));
       const [S6] = await page('hourly-est', hourly([]), U(W(16, 30))), r6 = await S6.bars('NVDA', '1h');
       check('hourly stock chart, no prints: the estimate is scaled from the proxy at the close (16:00), not half an hour after it', r6.live && Math.abs(r6.live.price - 110) < 1e-6 && r6.t[2] === W(16, 0), JSON.stringify(r6.live));
+      // the minutes after a close, on files read at 15:45: the close is what the stand-in made of the last quarter of an hour, the same on every timeframe
+      const quarter = (over = {}, minutes = 90) => (w) => { w.stocks = { NVDA: 'xyz:NVDA' }; w.rows = [{ symbol: 'NVDA', tfs: ['1m', '5m', '1h', '1d', 'x1m'], tier: 1 }];
+        const file = (tf, t, c) => { w.main.files[tf + '/NVDA'] = { symbol: 'NVDA', tf, t, o: c, h: c, l: c, c, v: t.map(() => 1), meta: { tz: 'America/New_York', type: 'EQUITY', asof: U(W(15, 45)) - 2, last: 100, ...over }, fetched: U(W(15, 45)) }; }, flat = (t) => file(...t, t[1].map(() => 100));
+        flat(['1m', Array.from({ length: 30 }, (_, k) => W(15, 15) + 60 * k)]); flat(['5m', [W(15, 30), W(15, 35), W(15, 40)]]); flat(['1h', [W(13, 30), W(14, 30), W(15, 30)]]); file('1d', [W(0) - 86400, W(0)], [98, 100]);
+        w.main.files['x1m/NVDA'] = { symbol: 'NVDA', tf: 'x1m', t: [], o: [], h: [], l: [], c: [], v: [], meta: { tz: 'America/New_York', type: 'EQUITY' }, fetched: U(W(15, 45)) };
+        w.hl = () => candles(U(W(15, 0)), minutes, (k) => { const p = k < 45 ? 200 : k < 60 ? 202 : 204; return [p, p, p, p]; }).filter((c) => c.t <= Date.now()); }; // up 1% at 15:45, another 1% at 16:00
+      const after = async (name, now, ...o) => { const [S] = await page(name, quarter(...o), now), out = {}; for (const tf of ['1m', '5m', '15m', '1h', '1d']) out[tf] = await S.bars('NVDA', tf); return out; };
+      const at4 = await after('to-close', U(W(16, 4)) + 30), e4 = Object.values(at4), last = (r) => r.c[r.c.length - 1];
+      check('four minutes after the close, on files of 15:45: every timeframe has the same close, the same price now and the same change', e4.every((r) => r.live && r.live.kind === 'ext' && r.live.isEst && Math.abs(r.live.base - 101) < 1e-6 && Math.abs(r.live.price - 102) < 1e-6), JSON.stringify(e4.map((r) => r.live && [r.live.base, r.live.price])));
+      check('... the day ends at that close, the bars between are there, marked as estimates, and it says where the files ended', last(at4['1d']) === 101 && at4['5m'].t.slice(2).join() === [40, 45, 50, 55, 60].map((m) => W(15, m)).join() && at4['5m'].c.slice(2).join() === '100,101,101,101,102' && at4['1h'].t.slice(2).join() === [W(15, 30), W(16, 0)].join() && at4['1h'].c.slice(2).join() === '101,102'
+        && at4['5m'].live.est[0][0] === W(15, 45) && e4.every((r) => r.live.short === W(15, 44)), JSON.stringify([at4['5m'].t.slice(2).map((t) => (t - W(15, 0)) / 60), at4['5m'].c, at4['1h'].c, at4['5m'].live, e4.map((r) => r.live.short - W(15, 0))]));
+      const at0 = await after('to-close-0', U(W(16, 1)) + 5, {}, 60);
+      check('... until something has traded after the bell, a chart is what it was in the session', Object.values(at0).every((r) => r.live && r.live.kind === 'fill' && Math.abs(last(r) - 101) < 1e-6), JSON.stringify(Object.values(at0).map((r) => r.live && [r.live.kind, last(r)])));
+      const whole = await after('to-close-whole', U(W(16, 4)) + 30, { asof: U(W(16, 0)) + 1, last: 100.4 });
+      check('... files that have the close keep it', whole['5m'].live.base === 100.4 && whole['1d'].live.base === 100 && Object.values(whole).every((r) => !('short' in r.live)), JSON.stringify(Object.values(whole).map((r) => r.live && [r.live.base, r.live.price, r.live.short])));
     } finally { Date.now = realNow; console.warn = warn; }
   }
   // world markets keep their own hours

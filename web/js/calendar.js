@@ -65,6 +65,17 @@ export function usLastClose(w) {
   }
 }
 
+// What a time of day outside the regular session is called, at wall-clock second w. The overnight session runs
+// from 20:00 to 04:00 into a trading day, so Sunday evening has one and Friday evening has none. After a 13:00
+// close prints run to 17:00, and no session follows (those days come before a holiday or a weekend).
+export function usPhase(w) {
+  const n = Math.floor(w / 86400), m = Math.floor((w - n * 86400) / 60), trades = (d) => weekday(d) < 5 && !usHoliday(d);
+  const end = usEarlyClose(n) ? 17 * 60 : 20 * 60;
+  if (trades(n) && m >= 4 * 60 && m < end) return m < usCloseMin(n) ? 'pre-market' : 'after hours';
+  const d = m >= end ? n + 1 : n;
+  return trades(d) && (m < 4 * 60 || m >= 20 * 60) ? 'overnight' : usHoliday(d) ? 'holiday' : 'weekend';
+}
+
 const FULL = ['Christmas', "New Year's Day", 'Good Friday'];
 const EARLY_HALT_FUTURES = ['ES', 'NQ', 'YM', 'RTY', 'MES', 'MNQ', 'MYM', 'M2K', 'NKD', // stock indexes
   'ZT', 'ZF', 'ZN', 'TN', 'ZB', 'UB',                                                    // Treasuries

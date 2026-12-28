@@ -81,6 +81,8 @@ const matchingNow = (bars) => Object.keys(PRESETS).filter((k) => pageScan(PRESET
   // unknown is blank, not zero: an index, a future, a stock in another currency without a rate
   const unknown = [rowObject(screenRow(daily)), rowObject(screenRow(yen)), rowObject(screenRow(eq, 0))];
   check('row: an unknown dollar volume is blank, so it passes no filter (0 would pass every "at most")', unknown.every((r) => r.dv === null) && unknown.every((r) => !passes(r, validFilters([{ k: 'dv', op: 'lte', v: '1M' }])) && !passes(r, validFilters([{ k: 'dv', op: 'gte', v: '0' }]))));
+  const rolled = rowObject(screenRow({ ...daily, meta: { ...daily.meta, type: 'FUTURE', prev: { t: daily.t[daily.t.length - 1], c: c / 1.02 } } }));
+  check('row: a future on the day it changes contract: change and gap are against its own previous close', rolled.chg === 2 && rolled.gap === Math.round((b.o[n - 1] / (c / 1.02) - 1) * 10000) / 100 && rolled.last === row.last && rolled.w1 === row.w1);
   check('row: gap and ATR', row.gap === Math.round((b.o[n - 1] / b.c[n - 2] - 1) * 10000) / 100 && row.atr > 0 && row.atr < 20);
   const short = sliceBars(daily, daily.t.length - 40), rs = rowObject(screenRow(short));
   check('row: too little history leaves the long values blank, not wrong', rs.s200 === null && rs.y1 === null && rs.hi52 === null && rs.chg !== null && screenRow(sliceBars(daily, daily.t.length - 1)) === null);
@@ -206,6 +208,7 @@ try {
       const d = dailyBars(opts.n || 1500, opts.seed, sym); d.meta = { ...d.meta, tz: opts.tz || 'America/New_York', type: opts.type || 'EQUITY' };
       if (opts.shift) d.t = d.t.map((t) => t + opts.shift * 86400);
       if (opts.fetched) d.fetched = opts.fetched(d);
+      if (opts.scale) for (const k of ['o', 'h', 'l', 'c']) d[k] = d[k].map((x) => x * opts.scale);
       bars[sym] = d;
       cat.symbols.push({ symbol: sym, tfs: opts.tfs || ['1d'], type: opts.type || 'EQUITY', ...(opts.mkt ? { mkt: opts.mkt, cur: 'JPY' } : {}) });
       cat.file[sym] = sym.replace(/[^A-Za-z0-9._-]/g, '_');
@@ -226,11 +229,12 @@ try {
     STRAY: { seed: 12, shift: 1 },                                        // one US symbol with a bar a day later than the rest
     HALF: { seed: 6, fetched: (d) => Math.floor(d.t[1499] / 86400) * 86400 + 16 * 3600 }, // last read at 11:00 New York on its newest day
     NOTFS: { raw: { symbol: 'NOTFS', type: 'EQUITY' } },                  // a damaged catalog entry
+    'SHIB-USD': { seed: 8, type: 'CRYPTOCURRENCY', tz: 'UTC', scale: 1e-8 }, 'BTC-USD': { seed: 9, type: 'CRYPTOCURRENCY', tz: 'UTC' }, // the page scans the first itself
   });
   writeFileSync(join(main, 'data', '1d', 'BAD.json'), '{not json');
   const r = screenSite(main, now), screened = Object.keys(r.screen.rows).sort().join();
   check('build: compressed (.json.gz) and plain files are both read', readSeries(join(main, 'data', '1d'), 'AAA').c.length === 1500 && readSeries(join(main, 'data', '1d'), 'BBB').c.length === 1500);
-  check('build: every symbol with daily history here is screened; an unreadable file or a damaged catalog entry is passed over, not fatal', screened === '7203.T,AAA,BBB,CCC,DDD,HALF,STRAY' && r.failed === 1 && r.screen.rows.AAA.length === SCREEN_KEYS.length && r.screen.generated === 1234, `${screened} failed ${r.failed}`);
+  check('build: every symbol with daily history here is screened, but for a coin whose closes have one figure; an unreadable file or a damaged catalog entry is passed over, not fatal', screened === '7203.T,AAA,BBB,BTC-USD,CCC,DDD,HALF,STRAY' && r.failed === 1 && r.screen.rows.AAA.length === SCREEN_KEYS.length && r.screen.generated === 1234, `${screened} failed ${r.failed}`);
   check('build: each row ends with the day of its newest bar (a series that stopped is told from a current one by it)', r.screen.cols[r.screen.cols.length - 1] === 'day' && r.screen.rows.AAA[SCREEN_KEYS.indexOf('day')] === lastDay && r.screen.rows.STRAY[SCREEN_KEYS.indexOf('day')] === lastDay + 1);
   check('build: dollar volume comes from the summary file, and presets are listed by name', r.screen.rows.BBB[SCREEN_KEYS.indexOf('dv')] === 9e7 && Object.keys(r.screen.presets).join() === Object.keys(PRESETS).join() && r.screen.cols.join() === SCREEN_KEYS.join());
   // A. every symbol x preset, both directions: what is published (or absent) is what a scan of that file gives
@@ -312,10 +316,13 @@ try {
   const mk = (sym, seed, last, meta) => { const d = dailyBars(900, seed, sym), sh = last - d.t[899]; d.t = d.t.map((t) => t + sh); d.meta = { name: sym, type: 'EQUITY', exchange: 'NYSE', currency: 'USD', tz: 'America/New_York', ...meta }; return d; };
   const series = { AAA: mk('AAA', 1, end), BBB: mk('BBB', 2, end, { exchange: 'NasdaqGS' }), CCC: mk('CCC', 3, end - 86400), GONE: mk('GONE', 4, end - 49 * 86400), 'TOK.T': mk('TOK.T', 5, end - 6 * 86400, { exchange: 'Tokyo' }), 'SHIB-USD': mk('SHIB-USD', 6, end, { type: 'CRYPTOCURRENCY', exchange: 'CCC' }) };
   for (const k of ['o', 'h', 'l', 'c']) series['SHIB-USD'][k] = series['SHIB-USD'][k].map((x) => x * 1e-7);
+  const realNow = Date.now; Date.now = () => (end + 4 * 86400) * 1000; // (a very cheap coin's bars are read from its exchange as far back from now as one request reaches)
   const realFetch = globalThis.fetch, RealBlob = globalThis.Blob, realUrl = [URL.createObjectURL, URL.revokeObjectURL];
   globalThis.fetch = async (url) => {
     const u = decodeURIComponent(String(url)); let b = {};
     if (u.includes('api/health')) b = { ok: true }; else if (u.includes('universe.json')) b = { sectors: [], stocks: {} };
+    else if (u.includes('exchange.coinbase.com')) { if (!u.includes('/SHIB-USD/')) return { ok: false, status: 503, json: async () => ({}) }; const d = series['SHIB-USD']; // (it has the candles of this one only)
+      b = d.t.map((t, i) => [t, d.l[i], d.h[i], d.o[i], d.c[i], 1]).filter((r) => r[0] * 1000 >= Date.parse(new URL(u).searchParams.get('start'))).reverse(); }
     else if (u.includes('/api/batch')) { const syms = /symbols=([^&]*)/.exec(u)[1].split(','); b = { bars: Object.fromEntries(syms.filter((x) => series[x]).map((x) => [x, series[x]])), errors: {} }; }
     return { ok: true, status: 200, json: async () => b };
   };
@@ -354,9 +361,16 @@ try {
   const hLow = await heads('1d', cmp(price('close'), 'gt', num(0), '1h')), hHigh = await heads('1d', cmp(price('close'), 'gt', num(0), '1w')), hSame = await heads('1w', cmp(price('close'), 'gt', num(0), '1d'));
   const tagged = (hd) => hd.split('|').filter((x) => / (1h|D|W|M)$/.test(x)).join();
   check('Scanner: a value column is tagged with a timeframe only when the condition really reads a higher one', tagged(hLow) === '' && tagged(hSame) === '' && tagged(hHigh).endsWith(' W') && !tagged(hHigh).includes(','), `${hLow} / ${hHigh} / ${hSame}`);
+  { const ng = mk('NG=F', 8, end, { type: 'FUTURE', exchange: 'NY Mercantile' }), c = ng.c; c[898] = 3.444; c[899] = 2.991; ng.meta.prev = { t: end, c: 3.125 }; series['NG=F'] = ng;
+    const row = async (cfg) => (await scan({ rs: anyClose, ...cfg })).root.querySelector('table').querySelectorAll('tr').find((tr) => tr.kids[0].textContent === 'NG=F').textContent, day = await row({}), week = await row({ tf: '1w' });
+    check('Scanner: a future on the day it changes contract shows the new contract\'s own change; its week is measured as ever', day.includes('-4.29%') && !week.includes('-4.29%'), `${day} / ${week}`);
+    delete series['NG=F']; }
+  series['BONK-USD'] = { ...series['SHIB-USD'], symbol: 'BONK-USD' };
+  const rule = await scan({ rs: anyClose }), filter = await scan({ filters: [{ k: 'chg', op: 'gte', v: '-100' }] }); delete series['BONK-USD'];
+  check('Scanner: a very cheap coin whose exchange does not answer is not judged by prices of one figure, and is named', [rule, filter].every((r) => r.syms === kept && /1 had no data/.test(r.text) && /No data for: BONK-USD/.test(r.text)), `${rule.syms} / ${filter.syms} / ${filter.text.slice(-300)}`);
   delete series.GONE;
   const clean = await scan({ filters: [{ k: 'chg', op: 'gte', v: '-100' }] });
   check('Scanner: with nothing stopped, nothing is said about it', clean.syms === kept && !/left out|stopped/i.test(clean.text));
-  globalThis.fetch = realFetch; globalThis.Blob = RealBlob; [URL.createObjectURL, URL.revokeObjectURL] = realUrl;
+  Date.now = realNow; globalThis.fetch = realFetch; globalThis.Blob = RealBlob; [URL.createObjectURL, URL.revokeObjectURL] = realUrl;
 }
 done('screen');

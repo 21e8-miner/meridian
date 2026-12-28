@@ -26,23 +26,54 @@ export const clear = (el) => { while (el.firstChild) el.removeChild(el.firstChil
 // el.append(...) for a list that may hold nothing-to-show entries: DOM append would write a null as
 // the text "null" (h() already skips them for its children).
 export function appendAll(el, ...kids) { el.append(...kids.flat(Infinity).filter((k) => k != null && k !== false)); return el; }
+// Makes element `a` look like `b` without replacing what is already there: what the pointer is on, a
+// click half made and the scroll position survive an update. Listeners belong on a parent that stays.
+export function morph(a, b) {
+  if (a.nodeType === 3) { if (a.data !== b.data) a.data = b.data; return; }
+  for (const { name, value } of [...b.attributes]) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
+  for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name);
+  const old = [...a.childNodes], now = [...b.childNodes];
+  now.forEach((n, i) => { const o = old[i]; if (!o) a.append(n); else if (o.nodeName !== n.nodeName) o.replaceWith(n); else morph(o, n); });
+  for (const o of old.slice(now.length)) o.remove();
+}
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const uid = () => Math.random().toString(36).slice(2, 10);
 export const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-export function fmtPrice(p) {
+// How many decimals a price is written with, by how finely its own market quotes it: a stock or an index two (four
+// under a dollar, six under a cent), a future as many as its contract's tick has, a currency pair four (three from 100
+// up, two from 1,000), a coin, an XYZ: or a LIGHTER: market about four figures. Never more than the bars keep (_round in server.py).
+const TICK = { NG: 3, QG: 3, SI: 3, SIL: 3, HG: 4, MHG: 4, HO: 4, RB: 4, HE: 3, LE: 3, GF: 3, ZT: 3, ZF: 3, ZN: 3, TN: 3, ZB: 3, UB: 3,
+  '6A': 5, '6B': 4, '6C': 5, '6E': 5, '6J': 7, '6M': 5, '6N': 5, '6S': 5 };
+export function priceDigits(symbol, p) {
+  const s = String(symbol || ''), a = Math.abs(p) || 0, whole = a >= 1 || !a;
+  const plain = whole ? 2 : a >= 0.01 ? 4 : 6, four = whole ? 4 : Math.min(8, 3 - Math.floor(Math.log10(a)));
+  if (s.endsWith('=F')) return Math.max(plain, Math.min(TICK[s.slice(0, -2)] || 2, a >= 100 ? 3 : whole ? 4 : 8));
+  if (s.endsWith('=X')) return a >= 1000 ? 2 : a >= 100 ? 3 : four;
+  if (s.endsWith('-USD')) return a >= 10 ? 2 : four;
+  if (s.startsWith('XYZ:') || s.startsWith('LIGHTER:')) return a >= 100 ? 2 : a >= 10 ? 3 : four;
+  return /^\^(TNX|TYX|FVX|IRX)$/.test(s) ? 3 : plain;
+}
+// `by`: the symbol whose price this is, or the number of decimals (a change is written like the price it is a change of).
+export function fmtPrice(p, by) {
   if (p == null || p !== p) return '–';
-  const a = Math.abs(p);
-  const d = a >= 1000 ? 2 : a >= 1 ? 2 : a >= 0.01 ? 4 : 6;
+  const d = typeof by === 'number' ? by : priceDigits(by, p);
   return p.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 }
+// Decimals for an indicator's values of up to that size: two, and more where two would leave nothing of them (the
+// MACD of a currency).
+export const valueDigits = (v) => { const a = Math.abs(v); return a > 0 && a < 1 ? Math.min(12, 2 - Math.floor(Math.log10(a))) : 2; };
+// The clock on the wall in a time zone at that moment, written as seconds like the bars' own times.
+export function wallNow(tz, ms = Date.now()) { try { return Date.parse(new Date(ms).toLocaleString('en-US', { timeZone: tz || 'America/New_York' }) + ' UTC') / 1000; } catch { return ms / 1000; } }
+// The name shown for the market or fund an estimate moves with: 'xyz:XYZ100' -> 'XYZ100', 'yh:IWM' -> 'IWM', 'BTC' -> 'BTC'.
+export const srcName = (src) => String(src || '').split(':').pop();
 // The browser tab's title for a chart: its symbol and newest price, so a tab in the background can be
 // read at a glance. Outside regular hours a stock shows its extended price, '≈' when that is an estimate.
 export function tabTitle(b) {
   const n = b && b.c ? b.c.length : 0;
   if (!n) return 'Meridian';
-  const lv = b.live && b.live.kind === 'ext' && b.live.price > 0 ? b.live : null;
-  return `${b.symbol} ${lv && lv.isEst ? '≈' : ''}${fmtPrice(lv ? lv.price : b.c[n - 1])} · Meridian`;
+  const lv = b.live && b.live.kind === 'ext' && b.live.price > 0 ? b.live : b.now ? { price: b.now.price, isEst: b.now.est } : null;
+  return `${b.symbol} ${lv && lv.isEst ? '≈' : ''}${fmtPrice(lv ? lv.price : b.c[n - 1], b.symbol)} · Meridian`;
 }
 // ── a series' bar axis ──
 // Drawings are saved by time and placed by bar index. Between two bars a time sits in proportion.
@@ -54,6 +85,10 @@ export function tabTitle(b) {
 // on that bar when it arrives); only past the session's end does the average take over. The chart
 // and the alerts both read these, so an alert watches the line that is drawn. idxOfTime and
 // timeOfIdx are exact inverses.
+// The close bar `i` is measured against: the one before it, except on the day a continuous future changes
+// contract, when it is the new contract's own (meta.prev, from server.py: own_close; a daily close, so
+// weekly and monthly bars do not use it). `b` can be the row of the Markets view as well ({ t, c, prev }).
+export function prevClose(b, i = b.t.length - 1) { const p = b.tf && b.tf !== '1d' ? null : b.prev || (b.meta && b.meta.prev); return p && p.t === b.t[i] ? p.c : i > 0 ? b.c[i - 1] : NaN; }
 export function barSpan(T) { const n = T.length; return n > 1 && T[n - 1] > T[0] ? (T[n - 1] - T[0]) / (n - 1) : 86400; }
 // The axis right of the newest bar: `k` bars at `step` (what is left of the session), then `span` a bar.
 // The step is the median recent gap; a session is a run of bars with no gap of 3 steps or more, and
@@ -185,7 +220,7 @@ export function menu(x, y, items) {
   document.body.append(el);
   const r = el.getBoundingClientRect();
   el.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
-  el.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+  el.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + 'px'; // (one taller than the window scrolls: app.css)
   const off = (e) => { if (!el.contains(e.target)) { el.remove(); document.removeEventListener('mousedown', off, true); } };
   setTimeout(() => document.addEventListener('mousedown', off, true), 0);
   return el;

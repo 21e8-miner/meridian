@@ -50,3 +50,17 @@ export function cut(bars, n) { const o = { ...bars }; for (const k of ['t', 'o',
 let fails = 0;
 export function check(name, cond, extra = '') { if (!cond) fails++; console.log((cond ? 'ok  ' : 'FAIL') + ' ' + name + (extra !== '' ? ' ' + extra : '')); }
 export function done(label) { console.log(fails ? `${label}: ${fails} FAILED` : `${label}: all passed`); if (fails) process.exitCode = 1; }
+
+// One message of Yahoo's quote feed (PricingData, base64): symbol, price, time (ms), session, the close its change is against,
+// and what only some of them say: the day's volume so far, its high and its low.
+export function pricing(id, price, time, hours, prev = 0, { vol = 0, hi = 0, lo = 0 } = {}) {
+  const out = [0x0a, id.length, ...[...id].map((c) => c.charCodeAt(0)), 0x15, ...new Uint8Array(new Float32Array([price]).buffer), 0x18];
+  const signed = (x) => { let zz = x * 2; while (zz >= 128) { out.push((zz % 128) + 128); zz = Math.floor(zz / 128); } out.push(zz); };
+  signed(time);
+  if (hours) out.push(0x38, hours);
+  if (vol) { out.push(0x48); signed(vol); }
+  if (hi) out.push(0x55, ...new Uint8Array(new Float32Array([hi]).buffer));
+  if (lo) out.push(0x5d, ...new Uint8Array(new Float32Array([lo]).buffer));
+  if (prev) out.push(0x65, ...new Uint8Array(new Float32Array([price - prev]).buffer));
+  return btoa(String.fromCharCode(...out));
+}

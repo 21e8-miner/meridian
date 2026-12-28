@@ -24,27 +24,38 @@ npm test
 
 | File | Covers |
 | --- | --- |
-| `tests/smoke.mjs` | all 66 indicators on daily and 5-minute bars (one value per bar, finite, unchanged when the future is removed), reference values by hand, timeframe aggregation, higher-timeframe alignment, dividend adjustment, automated analysis |
+| `tests/smoke.mjs` | all 66 indicators on daily and 5-minute bars (one value per bar, finite, unchanged when the future is removed), reference values by hand, timeframe aggregation, higher-timeframe alignment, dividend adjustment, automated analysis, how many decimals each kind of market's prices are written with |
 | `tests/engine.mjs` | fills, fees, slippage, sizing, stops, targets, trailing and time exits, short side, rule evaluation, multi-timeframe rules, yearly table, parameter sweep, IS/OOS split audit, Monte Carlo resampling, execution cost sensitivity, statistics |
 | `tests/formula.mjs` | rules as text: round trips, alternate spellings, error messages |
 | `tests/lab.mjs` | model lab: split, embargo, no output on training bars |
 | `tests/markets.mjs` | Markets view: period changes by calendar (holidays, month ends, year to date), breadth, treemap layout (areas, bounds, no overlap), tile colors |
-| `tests/coins.mjs` | coins live from Coinbase and Kraken: which pair, joining their candles and trades to a polled or snapshot series, a source that does not answer, the sockets' messages |
-| `tests/stream.mjs` | streamed trades: which charts follow which market, how a trade moves an estimate (ratio, poll time, bar bounds, daily sessions untouched), trades arriving ahead of their candle, new bars from both, subscriptions and reconnects against a stand-in socket |
-| `tests/parity.mjs` | the browser port of the live fill and of the market summary rows gives the same results as the Python (cases written by `tests/make_parity.py`) |
+| `tests/board.mjs` | Markets view, live: which day a price belongs to, joining it to a year of closes (new session, missed session, a quote that states the wrong previous close, midnight UTC for coins, splits and stock dividends), the turns a long list takes on Yahoo's hundred places, one subscription for all coins |
+| `tests/view.mjs` | the Markets view itself, opened on a stand-in page (`tests/page.mjs`) with a clock and sockets of its own: live prices reach the tiles and outlive a change of list and a new build, and the note and tooltip say what they are |
+| `tests/status.mjs` | the status line, word for word, in each state a chart can be in: its session, overnight, a holiday, a provider that does not answer, a shared-page copy of some age |
+| `tests/lighter.mjs` | Lighter's markets: the lists, joining its answers into one history, never more requests in a minute than it allows (other tabs counted), a watchlist's rows from one request, a scan from the Scanner's own menu |
+| `tests/coins.mjs` | coins live from Coinbase and Kraken: which pair, joining their candles and trades to a polled or snapshot series, coins of a few millionths of a dollar on charts, in rules, backtests and a paper bot, a source that does not answer or hangs, the sockets' messages |
+| `tests/stream.mjs` | streamed trades: which charts follow which market, how a trade moves an estimate (ratio, poll time, bar bounds, daily sessions untouched), trades arriving ahead of their candle, new bars from both, subscriptions and reconnects against a stand-in socket; a whole day on the shared page, from the pre-market to the evening, on builds that lag behind it; alerts on trades and minute checks |
+| `tests/alerts.mjs` | when a stock's alert may tell and when it must not: around the open and the close, on old copies, on sloping lines, on an exact touch |
+| `tests/dates.mjs` | not part of `npm test`; run `npm run test:dates` before a commit: every suite again at seven other dates and time zones (09:29 in New York among them), since a test that leans on today's date would stop the site from publishing later |
+| `tests/parity.mjs` | the browser port of the live fill and of the market summary rows gives the same results as the Python (cases written by `tests/make_parity.py`; with `--check` it says whether they are still what the server gives) |
+| `tests/chart.mjs` | the real chart and app shell on a stand-in page: a drawn line is where its alert reads it (log scale, the space right of the newest bar), axis and legend labels fine enough to tell apart, the linked crosshair, two loading races, indicators that go with the trades |
+| `tests/sites.mjs` | the published data: one symbol's files on several sites, a source that fails, estimates on a snapshot of some age |
 | `tests/calendar.mjs` | the page's US calendar: holidays, short days, futures halts, the Good Friday jobs-report session, a foreign stock's own close, time-zone offsets across a clock change |
-| `tests/test_server.py` | provider parsing: null rows, stub bars, wall-clock times, duplicate sessions, adjusted closes; market sessions; the live fill (projection maths, agreement across timeframes, market hours); the shared-site build (which series are due, across closes, weekends, holidays and a clock change); the metrics (text format, histogram arithmetic, provider failure counting, the `/metrics` endpoint on a live local server) |
+| `tests/test_server.py` | provider parsing: null rows, stub bars, wall-clock times, duplicate sessions, adjusted closes; market sessions; the live fill (projection maths, agreement across timeframes, market hours); prints far off the market; a coin's blank day after midnight; futures that change contract; the shared-site build (which series are due, across closes, weekends, holidays and a clock change); the metrics (text format, histogram arithmetic, provider failure counting, the `/metrics` endpoint on a live local server) |
+| `tests/test_build.py` | the shared-site build: when each market's members are due, which series are read again and which carried over |
+| `tests/tape.mjs` | one-minute bars made from pushed trades: growing them onto a polled or published series, what a poll replaces, volumes from the day's total |
+| `tests/test_official.py` | a stock's intraday bars held against its official days: running totals in place of a minute's volume, the first bar's open, short days, what is left alone |
 
 ## What is in it
 
 | Area | What it does |
 | --- | --- |
-| **Charts** | Candles, hollow, Heikin-Ashi, OHLC bars, line, area. 1m to monthly; intraday charts of an open market refresh every 15 seconds. Log scale, volume, volume-by-price. 1, 2 or 4 charts side by side. 66 built-in indicators, each of which can be computed on a higher timeframe and overlaid. Right-click a bar to anchor a VWAP there. Optional dividend-adjusted prices. Drawing tools: trendline, ray, horizontal line, rectangle, Fibonacci, note, measure; points snap to the nearest open/high/low/close (hold Alt for free placement). Drawings are saved per symbol. Crosshairs are linked across charts; drag the price axis to zoom it, arrow keys pan. |
-| **Markets** | A whole list at once: heat map grouped by sector (color = change over 1 day to 1 year, area = dollar volume or equal), advancers and decliners, share above the 50- and 200-day averages, 52-week closing highs and lows, a table per sector, strongest and weakest. Click a tile to open its chart, a sector to zoom into it. |
+| **Charts** | Candles, hollow, Heikin-Ashi, OHLC bars, line, area. 1m to monthly; intraday charts of an open market refresh every 15 seconds. Prices are written in the steps their market trades in (1.0681 for the euro, 2.955 for natural gas). Log scale, volume, volume-by-price. 1, 2 or 4 charts side by side. 66 built-in indicators, each of which can be computed on a higher timeframe and overlaid. Right-click a bar to anchor a VWAP there. Optional dividend-adjusted prices. Drawing tools: trendline, ray, horizontal line, rectangle, Fibonacci, note, measure; points snap to the nearest open/high/low/close (hold Alt for free placement). Drawings are saved per symbol. Crosshairs are linked across charts; drag the price axis to zoom it, arrow keys pan. |
+| **Markets** | A whole list at once: heat map grouped by sector (color = change over 1 day to 1 year, area = dollar volume or equal), advancers and decliners, share above the 50- and 200-day averages, 52-week closing highs and lows, a table per sector, strongest and weakest. Prices move while you watch ([how](#the-markets-view-live)). Click a tile to open its chart, a sector to zoom into it. |
 | **Auto analysis** | Trendlines through swing pivots (with touch counts and break detection), support / resistance zones, Fibonacci retracement of the dominant swing, 20 candlestick patterns, chart patterns (double top / bottom, head & shoulders, triangles, wedges, channels, rectangle), open gaps. A side panel lists what was found plus a multi-timeframe trend table. |
-| **Scanner** | Filters on daily values (change over 1 day to 1 year, dollar and relative volume, RSI, distance from the 50 and 200 SMA and the 52-week range, ATR, gap), then conditions built by pointing and clicking or typed as text (`close > sma(200) and rsi(14) < 30 @1w`): indicator vs indicator or value, crosses, candlestick patterns, auto-analysis signals, each on its own timeframe. Built-in lists or any watchlist. Ten presets. Results save to a watchlist or CSV. On the shared page the filters and the presets run on every symbol at once (below). |
+| **Scanner** | Filters on daily values (change over 1 day to 1 year, dollar and relative volume, RSI, distance from the 50 and 200 SMA and the 52-week range, ATR, gap), then conditions built by pointing and clicking or typed as text (`close > sma(200) and rsi(14) < 30 @1w`): indicator vs indicator or value, crosses, candlestick patterns, auto-analysis signals, each on its own timeframe. Built-in lists, any watchlist, or the markets of the Lighter exchange ([how](#lighters-markets)). Ten presets. Results save to a watchlist or CSV. On the shared page the filters and the presets run on every symbol at once (below). |
 | **Strategy Tester** | Entry and exit rules from the same builder, long or short, stop / target / trailing stop / time exit, fees and slippage. Report with equity vs buy & hold, drawdown, a year-by-year table, trade list (CSV export), trades drawn on the chart. Dividends included by default. **Stress test** audits the 70 / 30 in-sample vs out-of-sample split, runs 1,000 deterministic Monte Carlo resamples (return & drawdown distributions, equity fan, block-bootstrap Sharpe 95% CI), and traces execution cost sensitivity to the exact breakeven friction. **Sweep a setting** runs a range of values for any number in the strategy and shows in-sample next to out-of-sample. Runs one symbol or a whole list. |
-| **Alerts & Bots** | Price-level alerts, alerts on a line you drew (right-click the chart), multi-factor rule alerts. Price and line alerts on a symbol with a live market (coins, futures with an estimate, `XYZ:`) fire on the trade that crosses. Paper bots track a tested strategy forward from the moment of deployment. |
+| **Alerts & Bots** | Price-level alerts, alerts on a line you drew (right-click the chart), multi-factor rule alerts. Price and line alerts fire on the trade that crosses: on coins, futures with an estimate and `XYZ:` markets at any time, on stocks during their session. Paper bots track a tested strategy forward from the moment of deployment. |
 | **Indicator Studio** | Write indicators in JavaScript. Saved scripts work on charts and inside scan, strategy and alert conditions. |
 | **Model Lab** | Logistic regression or boosted stumps predicting "up more than X% in N bars" from indicator inputs. Fitted on the first 70% of history, scored on the last 30% with an embargo between them. A saved model becomes an indicator. |
 | **Seasonality** | Month-by-year return grid, per-month averages and hit rates, day-of-week returns. |
@@ -70,9 +81,10 @@ npm test
 
 ## Near-real-time futures
 
-Free exchange data for futures is ten minutes late on every public source (measured on Yahoo and
-CNBC, 2026-11-15). Meridian closes that gap for the contracts below by projecting the missing
-minutes from a market that trades the same thing live, around the clock: a Hyperliquid perpetual.
+Yahoo's free futures data is ten minutes late (measured 2026-11-15). Meridian closes that gap for
+the contracts below by projecting the missing minutes from something that trades the same thing live:
+a Hyperliquid market, around the clock, or for the Russell and the Dow the prints of the fund on the
+same index, which Yahoo has in real time from 04:00 to 20:00 New York.
 
     estimate(now) = last exchange print x proxy(now) / proxy(at that print)
 
@@ -90,10 +102,15 @@ an estimate refresh every 5 seconds.
 | `SI=F` | `SILVER` | 1.7 bp / 4.6 bp | 11.8 bp / 34.7 bp |
 | `CL=F` | `CL` | 1.8 bp / 4.9 bp | 11.2 bp / 33.2 bp |
 | `BZ=F` | `BRENTOIL` | 2.9 bp / 7.6 bp | 12.6 bp / 35.5 bp |
+| `RTY=F`, `M2K=F` | prints of `IWM` | 0.5 bp / 2.2 bp | 4.1 bp / 12.6 bp |
+| `YM=F`, `MYM=F` | prints of `DIA` | 0.6 bp / 2.4 bp | 4.0 bp / 12.1 bp |
+| `BTC=F` | Bitcoin | 2.9 bp / 9.2 bp | 24.3 bp / 74.3 bp |
+| `ETH=F` | Ether | 3.8 bp / 9.9 bp | 22.1 bp / 79.4 bp |
 
-Measured on about 1,900 one-minute bars per contract. Contracts where the proxy did not beat the
-delayed price by at least 4x are left on the delayed feed (Dow, Russell, copper, natural gas,
-platinum, palladium, heating oil, euro, Nikkei).
+Measured on 1,900 to 3,100 one-minute bars per contract (about 250 for the last two). Contracts where
+the proxy did not beat the delayed price by at least 4x are left on the delayed feed (natural gas,
+copper, platinum, palladium, heating oil, gasoline, Treasuries, currencies, grains, Nikkei; checked
+again 2026-12-27).
 
 What to keep in mind:
 
@@ -102,12 +119,44 @@ What to keep in mind:
 - It is weakest right after a closure. Across a weekend the projection was 43 bp off at the reopen
   (the perpetual carries its own weekend premium); the status line says "rough" until the exchange
   has printed again.
+- It stops when the future does: in the break from 17:00 to 18:00, over a weekend or an early halt,
+  trades of the market it follows no longer move it. The Russell and the Dow have none overnight,
+  or on Sunday evening, when their funds do not trade.
+- Coin futures (`BTC=F`, `ETH=F` and the like) have no such break and trade on through the weekend. The
+  feed has their Friday evening and their Sunday but no Saturday (seen on 2026-12-27), so an estimate is
+  drawn for the first two. All of it belongs to Monday's daily bar, as at the exchange.
 - The live markets can also be charted directly, with real volume and no estimate involved: type
   `XYZ100`, or any `XYZ:` name (`XYZ:SP500`, `XYZ:GOLD`, `XYZ:NVDA`, …). They trade 24/7.
-- Other symbols are unchanged: currencies run about a minute behind, crypto a few seconds (Yahoo's
-  crypto bars were 4–16 s old when checked on 2026-11-22, so a perpetual would add little there). The
-  status line at the top right always says what the active chart is showing: live estimate
-  (green), delayed, market closed, or amber when a market is open but no new bars have arrived.
+- Other symbols need no estimate while they trade: coins follow their own exchange, stocks, indexes and
+  currencies Yahoo's pushed quotes (both below). The status line at the top right always says what
+  the active chart is showing: live estimate (green), delayed, market closed, or amber when a market is
+  open but no new bars have arrived.
+
+### Lighter's markets
+
+The Scanner's list menu has a section for the [Lighter](https://docs.lighter.xyz/trading/api) exchange: its 40 most traded
+perpetual contracts, one list for each kind (crypto, US stocks and funds, Asian stocks, commodities, currencies,
+private companies) and one of them all, as Lighter lists them that hour. The page reads them itself from Lighter's
+public API, so they work the same locally and on the shared page.
+
+- A symbol is written `LIGHTER:BTC` or `LIGHTER:NVDA`, and works wherever a symbol is typed: charts, watchlists,
+  alerts, backtests. Prices and volume are Lighter's own contracts', not the stock exchange's or Yahoo's.
+- Lighter answers 60 requests a minute and one market's bars are one request, so scans are paced at 45 a minute and
+  leave the rest for an open chart. The 40 most traded take seconds; all of them (215 in December 2026) about four
+  minutes the first time. Hourly and longer bars are then reused for ten minutes.
+- A scan reads the newest 500 bars, a chart up to 2,000. The exchange opened in 2025, so a monthly scan finds nothing.
+- Charts are read again every few seconds and do not follow each trade. Its spot pairs are left out. A contract that
+  never traded is named as having no data.
+
+### When a future changes contract
+
+A continuous future (`NG=F`) goes from one contract to the next every month or quarter, and its history
+then sets the new contract's bar beside the old one's close. Natural gas showed -13.2% on 2026-12-28:
+4.3% was the fall, the rest the step from January gas to February's. The server finds the contract the
+newest bar belongs to (`NGG27.NYM`) and reads that contract's own previous close; the chart's legend,
+the watchlist, the Markets view and the Scanner measure the day's change and gap against it, and the
+status line says so. The bars are not adjusted: the step stays in the history, and in every change
+over a week or more.
 
 ### Stocks outside regular hours
 
@@ -118,7 +167,30 @@ are filled in from the Hyperliquid perpetual on the same name, scaled to the las
 each new print re-anchors the estimate. Estimated bars are faded; the stretch is shaded and
 labelled "outside regular hours". Daily bars are never changed (a daily bar is the regular
 session): the latest print or estimate is drawn as a dotted line instead, and the watchlist shows
-it with a dot beside the price.
+it with a dot beside the price. Its change is against the official close on every timeframe; an intraday
+chart's last bar ends a little off it (1.5 bp in the median).
+
+Late reports and average-price trades also reach the feed outside regular hours, up to 5% off the
+market and gone a minute later. A print is left out when it stands off the prints on both sides of it
+by at least 0.8% and by eight times what those differ among themselves (`drop_bad_prints`). The newest
+print has nothing after it yet: one that far off waits for the next, and both are shown if that one
+went the same way. The last print of an evening waits for the next morning's.
+
+An estimate starts at the ratio of the print before it, and by the next print that ratio has moved: 6 bp from
+20:00 to 04:00 on a median night, 25 bp on one in ten. The bars in between are drawn from the one ratio to the
+other in a straight line, so none of it looks like a move of the price at 04:00. (With an hour of real prints
+hidden from it, over a month of 17 names, that was 3.4 bp off in the median, against 3.9 bp when the first ratio
+was held.) An estimated bar can therefore shift a little when the next print comes.
+
+From 20:00 to 04:00, Sunday evening to Friday morning, US stocks also trade in an overnight session. Yahoo
+leaves those trades out of its charts but pushes them to the page, so the newest one is kept there and put
+back after every refresh. For the first minute it is the price; after that it is what the perpetual's estimate
+goes on from, and the bars before it are brought to it as above. On 2026-12-27, the evening after a long
+weekend, estimates scaled to Thursday's last print were 8 bp off the next overnight trade (median of 16 names,
+the worst 56 bp), and 2 bp off when scaled to the overnight trade before it. A stock without a perpetual shows
+its newest overnight trade as a dotted line beside its bars, on every timeframe. A page opened during the night
+knows a stock's overnight price from its first trade after that, and once the pre-market's own prints arrive,
+at 04:00, the night's bars rest on those and the evening's again.
 
 Measured against a week of real extended-hours prints, reading the estimate one minute before the
 next real print arrived (15 liquid names):
@@ -163,6 +235,22 @@ currencies (thin, but they trade), other countries' holidays (a stock of another
 own closing time whatever the US calendar says), and closures nobody can know in advance (a day
 of mourning is added to the list when it is announced).
 
+### Faults in the provider's intraday bars
+
+Yahoo's intraday bars of stocks and funds have faults that its daily bars do not have, so they are held against
+those (`official.py`; measured 2026-12-28 on 40 large US names):
+
+- A minute's volume is sometimes the volume of the whole day so far: on 107 of 240 stock-days, and wider bars inherit
+  it. Such a minute gets back a volume in keeping with the minutes around it, and a wider bar the sum of its minutes.
+  On 78 of the 240 days the minutes added up to more than the official volume; afterwards on none.
+- The first bar of the day opens more than 0.1% off the official open on one day in eight: it gets the official one.
+- On a day that closes at 13:00 there is a bar stamped 13:00 that runs into the after-hours trades: it ends the day at
+  the official close instead.
+
+A repaired minute's volume is an estimate; the day's total is not touched. What cannot be told for certain stays as it
+came: thin and foreign stocks keep some of these faults, coins, futures and currencies do not have them. A scan of many
+symbols uses only the daily bars already at hand.
+
 ### Streaming
 
 Charts that follow a Hyperliquid market — an `XYZ:` chart, a future's live estimate, a stock's
@@ -174,25 +262,47 @@ chart opens its next bar as soon as something trades in the new minute. Two feed
 market: its trades, which set the price, and its 1-minute candles, which arrive about 0.14 s later
 (median) and complete the bar (volume, exact range). The status line adds
 "streaming" while the line is up. If it drops, it reconnects with growing waits and the polls carry
-on as before.
+on as before. The indicators on the chart go with the trades: a bar a trade opens has its values at once,
+and the newest bar's follow a few times a second. Trendlines, levels and patterns wait for the poll. A tab in the background keeps its streams (and its price in the tab's title) but polls only
+when another session opens; on coming back to it everything is refreshed at once.
 
 Stocks, ETFs, indexes and currencies follow their own prints, pushed by Yahoo's quote feed (the
 same line serves the coins no exchange here lists). In the regular session a print moves the newest
 bar and opens the next intraday one; before and after it, a print replaces the extended-hours value,
 and where that was an estimate the estimate carries on from the print. Daily bars stay the regular
 session's. On the shared page this is the only thing newer than the last build for most symbols, so
-there it moves a watchlist row and today's daily bar, not the intraday bars in between. Futures are
-not on this feed: Yahoo's are ten minutes late. *Built on a weekend: the feed was verified on coins;
-stock prints have not been watched live yet.*
+there it moves a watchlist row and today's daily bar. Intraday charts of New York stocks and funds go further: the
+page makes one-minute bars of the trades it hears (`web/js/tape.js`), so it has every bar since it was opened, and the
+status line says "live trades since" when that was. An estimate stands in only after a minute without a trade. When the newest
+build is from before the open, the first print of the session starts the new day: a row's change is
+measured against the close just before it, and the daily chart shows the price beside its bars until a
+build has the new one. When it is from before the close, the closing print is kept, and what follows is
+measured against that; a page that did not hear it takes the close from the first after-hours quote, which
+states it. Futures are not on this feed: Yahoo's are ten minutes late. *Stock prints have been watched live
+in Tokyo and in New York's overnight, pre-market and opening hours (2026-12-28), not yet at its close.*
+
+After more than half an hour without one, a print over 0.8% from the last waits for a second to bear it out,
+so one bad quote moves neither the chart nor an alert; a real jump shows with the next print.
+
+Yahoo serves the first hundred symbols a connection asks for and silently ignores the rest. A page that
+follows more takes turns: charts, alerts and the first names of the watchlist keep their places, and
+each of the others gives its place up once it has quoted.
 
 Price and drawn-line alerts on a coin, a future with a live estimate or an `XYZ:` market are checked on
 every trade as well as once a minute, and say "live" when a trade set them off. An alert on a stock
 is checked on its own prints during the regular session, never on a perpetual's trades, which are not
-prints of the stock. Its minute check reads the session's close
+prints of the stock. Its minute check reads the session's close, the official one once it is published,
 for a price alert, and for a line alert the bars of the chart the line was drawn on; outside regular
-hours on an intraday chart those include the estimate, and the alert says "an estimate" if it fires
-on one. If the minute check cannot be read (the server stopped, the network down), trades stop
-counting after about three minutes rather than being judged against an old level.
+hours on an intraday chart those include the estimate, brought up to the newest trade the page has seen
+as the chart itself is, and the alert says "an estimate" if it fires on one. An alert made after the close, when the shared
+page's newest build is from before it, takes its side from the next build. If the minute check cannot be
+read (the server stopped, the network down), trades stop counting after about three minutes rather than
+being judged against an old level.
+
+A sloping line is read on the bar the price belongs to. One drawn on pre-market or after-hours bars goes on
+from where it stood, bar by bar, once those bars leave the chart at the open; the chart itself then draws
+that line from what is left between its ends, much steeper, so the two differ. A rule alert looks at every
+bar since its last check, not only the newest.
 
 ### Coins
 
@@ -212,6 +322,37 @@ pair (about a quarter of the list, mostly small or listed elsewhere) take Yahoo'
 pushed instead of waiting for the poll: still a few seconds behind the trade, and for the quietest
 coins a minute or more apart. The browser connects to Coinbase, Kraken and Yahoo directly, without
 an account, only while something on screen or an alert follows a market there.
+
+For a while after midnight UTC, Yahoo lists a coin's finished day without a price and puts its range on
+the new one, which made the day's change run from the close of two days before. The server rebuilds
+both days from the hourly bars.
+
+Yahoo keeps six decimals. For a coin worth a few millionths of a dollar (SHIB, PEPE, BONK, FLOKI) that
+leaves one or two figures: it closes at 0.000003 day after day, and a real move shows as nothing or as a
+jump. The newest 290 or so bars of such a coin are therefore read whole from its exchange, for charts,
+watchlist rows, the Markets view, scans, alerts and backtests alike, and a paper bot's from its first day
+on. Older bars are still Yahoo's; a backtest that reaches back to them says so. While the exchange does
+not answer, rule alerts, bots and scans leave the coin alone instead of judging it by one figure.
+
+### The Markets view, live
+
+While the view is on screen, its tiles, breadth and tables follow the market (`web/js/board.js`): coins
+from Coinbase and Kraken, each in one subscription for the whole list; stocks, funds, indexes and
+currencies from Yahoo's pushed quotes while their exchange is open (New York in real time, others 15 to
+20 minutes late, as Yahoo has them); and the futures above from their estimates, which the tooltip
+says. Lists longer than Yahoo's hundred places take turns, the largest by dollar volume first. The line
+under the title counts how many prices are live. Tiles keep their places while their colors change, and
+the tables keep their order while the pointer is on them. Nothing is followed while the view is hidden
+or when the browser asks to save data.
+
+For a stock, a fund or an index, a new session's change is measured from the close this page has, if
+that was read after the session ended. A quote states a previous close of its own, but early in a
+session it can be the one before that (for the first 20 minutes in Tokyo on 2026-12-28), so it is used
+only where the page has none, and one that could be that old waits until 40 minutes in. On the day of a
+split or a stock dividend a symbol waits for bars that know of it. The watchlist follows the same rule
+(`web/js/days.js`). Currencies and
+futures are measured from the previous close that comes with their price, a coin's new day from its
+exchange's close at midnight UTC.
 
 ### How fast the data arrives
 
@@ -237,7 +378,7 @@ it. A
 static page cannot fetch the exchange feed itself, so between builds the page keeps itself current
 in the browser: it reads Hyperliquid directly and applies the same projection as the server
 (`web/js/static.js`, a port of the server code that `tests/parity.mjs` checks against it on about
-22,500 shared cases, market hours included).
+40,000 shared cases, market hours included).
 
 The data set has four tiers, so it can be wide without flooding the provider with requests:
 
@@ -281,7 +422,7 @@ lunch breaks count as open and holidays are not known). World markets are refres
 has closed has its final bar within the day. Script and stylesheet addresses carry a build
 version, so a browser never runs a mix of two builds' code.
 
-What differs from running locally: only the listed symbols have history (plus any `XYZ:` live
+What differs from running locally: only the listed symbols have history (plus any `XYZ:` or `LIGHTER:`
 market); symbols outside the core keep about four sessions of one-minute bars (broad ones two weeks of
 five-minute bars) and have no live estimate; a scan with
 conditions other than an unchanged preset downloads about 0.13 MB per symbol that passes its
@@ -293,8 +434,8 @@ second, larger one only when a list includes broad symbols.
 **Screening every symbol at once.** A scan of every shared symbol would download over a gigabyte
 of history, so each build answers the common questions in advance: after the snapshot,
 `tools/screen.mjs` runs the page's own code (`web/js/screen.js`, the same indicators and rule
-evaluator) over every daily file the site publishes and writes `data/screen.json`, about 1 MB for
-every shared symbol across both sites: each symbol's filter values, and for every preset how many
+evaluator) over every daily file the site publishes, save those of coins under $0.0001, which the page
+scans itself, and writes `data/screen.json`, about 1 MB for every shared symbol across both sites: each symbol's filter values, and for every preset how many
 bars ago it last matched (the newest ten bars). The Scanner answers filters, and an unchanged
 preset on the daily timeframe, from those files in a fraction of a second; other conditions are
 scanned from downloaded history, for the symbols that passed the filters only. `tests/screen.mjs`
@@ -391,10 +532,14 @@ web/js/data.js       fetch, cache, derived timeframes, higher-timeframe alignmen
 metrics.py           Prometheus metrics registry and text format    monitoring/  scrape config, alert rules
 web/js/static.js     data backend for the shared page: snapshot + live fill in the browser
 web/js/coins.js      coins brought up to now from their exchange; coinfeeds.js is the list of pairs (tools/coin_feeds.py)
-web/js/stream.js     trades pushed from Hyperliquid (WebSocket) onto charts and the watchlist
+web/js/stream.js     trades and quotes pushed from Hyperliquid, Coinbase, Kraken and Yahoo (WebSocket)
+web/js/status.js     the status line: where the active chart's newest price comes from and how old it is
 web/js/calendar.js   US market holidays and 13:00 closes, by rule (the page's copy of server.py's)
-tools/proxy_check.py measures whether a Hyperliquid market is a good live proxy for a future or stock
+tools/proxy_check.py measures whether a Hyperliquid market or a fund's prints are a good live proxy for a future or stock
 web/js/markets.js    Markets view: breadth, heat map, sector table, movers
+web/js/board.js      its live prices: which feed, and what is known of each symbol
+web/js/days.js       which day a price belongs to and the close its change is against (Markets, watchlist)
+tools/shared_page.py runs this checkout's page on the published site's data, to try a change before it ships
 web/universe.json    stock list with sectors (written by tools/make_universe.py)
 tools/snapshot.py    builds the shared site (four tiers, rolling refresh)
 tools/screen.mjs     screens every symbol a built site publishes; the daily signals feed

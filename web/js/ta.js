@@ -567,5 +567,7 @@ export function calcIndicator(id, bars, params) {
   }
   return out;
 }
+// The series was changed in place by a live trade: what was computed from it no longer holds.
+export const outdated = (bars) => { memo.delete(bars); };
 
 export const PALETTE = [C.a, C.b, C.c, C.d, C.e, C.g, C.f];

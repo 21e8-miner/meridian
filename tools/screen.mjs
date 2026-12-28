@@ -17,7 +17,8 @@ data/signals.json, its entries): a session gets an entry once this site and the 
 have both screened its close. Entries are carried from the previous build (--prev, else --site).
 
 The same functions run in the page, so the instant answers are the ones a scan of the downloaded
-files would give. A symbol that cannot be read is left out and counted, and a failure of the
+files would give. A symbol that cannot be read is left out and counted, a coin worth less than
+0.0001 is left to the page (web/js/coins.js: tiny), and a failure of the
 screening itself only costs the instant answers; the one thing that stops the step is the feed's
 history being unreadable, because an empty feed written over it could not be undone.
 */
@@ -28,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { decodeSeries } from '../web/js/static.js';
 import { screenSymbol, SCREEN_KEYS, PRESETS, isoDay, atomFeed, staleSyms } from '../web/js/screen.js';
 import { calendarOf } from '../web/js/markets.js';
+import { tiny } from '../web/js/coins.js';
 
 const KEEP_ENTRIES = 30; // sessions the feed keeps
 
@@ -67,6 +69,7 @@ export function screenSite(out, now) {
     try {
       if (!(e.tfs || []).includes('1d')) continue;
       const d = decodeSeries(readSeries(join(data, '1d'), cat.file[e.symbol]));
+      if (tiny(e.symbol, d.c[d.c.length - 1])) continue; // Yahoo's closes of such a coin have one figure: the page scans it itself, on its exchange's
       const daily = { symbol: e.symbol, tf: '1d', t: d.t, o: d.o, h: d.h, l: d.l, c: d.c, v: d.v, meta: d.meta || {} };
       const r = screenSymbol(daily, { now, dv: dv[e.symbol], fetched: d.fetched });
       if (!r) continue;

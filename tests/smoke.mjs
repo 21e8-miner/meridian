@@ -2,7 +2,7 @@
 import * as ta from '../web/js/ta.js';
 import * as auto from '../web/js/auto.js';
 import { aggregate, alignToBase, adjust, sliceBars } from '../web/js/data.js';
-import { tabTitle } from '../web/js/util.js';
+import { tabTitle, srcName, fmtPrice, priceDigits, valueDigits } from '../web/js/util.js';
 import { dailyBars, intradayBars, cut, check, done } from './fixture.mjs';
 
 const d = dailyBars(), n = d.t.length, part = cut(d, n - 60), i5 = intradayBars();
@@ -70,4 +70,18 @@ check('open gaps are unfilled', auto.openGaps(d).every((g) => { for (let k = g.i
 { const b = { symbol: 'ZEC-USD', c: [800, 803.57] }, ext = (isEst) => ({ symbol: 'NVDA', c: [140, 141], live: { kind: 'ext', price: 142.5, isEst } });
   check('tab title: symbol and newest price', tabTitle(b) === 'ZEC-USD 803.57 · Meridian' && tabTitle(null) === 'Meridian' && tabTitle({ symbol: 'X', c: [] }) === 'Meridian', tabTitle(b));
   check('tab title: the extended-hours price, marked when it is an estimate', tabTitle(ext(false)) === 'NVDA 142.50 · Meridian' && tabTitle(ext(true)) === 'NVDA ≈142.50 · Meridian' && tabTitle({ symbol: 'NQ=F', c: [1, 25000.5], live: { kind: 'fill', price: 3 } }) === 'NQ=F 25,000.50 · Meridian', tabTitle(ext(true))); }
+{ const b = { symbol: 'ZEC-USD', c: [800, 803.57] };
+  check('tab title: a price newer than the bars (the shared page) is the one shown', tabTitle({ ...b, now: { price: 810.25, est: false } }) === 'ZEC-USD 810.25 · Meridian' && tabTitle({ ...b, now: { price: 810.25, est: true } }) === 'ZEC-USD ≈810.25 · Meridian');
+  check('the name shown for what an estimate moves with', srcName('xyz:XYZ100') === 'XYZ100' && srcName('yh:IWM') === 'IWM' && srcName('BTC') === 'BTC'); }
+// a price is written as finely as its own market quotes it
+{ const want = { SPY: [[740.23, '740.23'], [1.175, '1.18'], [0.4321, '0.4321'], [0.0042, '0.004200']], '^GSPC': [[7430.93, '7,430.93']], '^TNX': [[5.028, '5.028']], '7203.T': [[3540, '3,540.00']],
+    'EURUSD=X': [[1.0681, '1.0681'], [0.98765, '0.9877']], 'USDJPY=X': [[162.231, '162.231']], 'USDKRW=X': [[1336.87, '1,336.87']],
+    'ES=F': [[7462.25, '7,462.25']], 'NG=F': [[2.955, '2.955']], 'HG=F': [[5.4775, '5.4775']], 'SI=F': [[41.937, '41.937']], 'HE=F': [[59.225, '59.225']], 'ZN=F': [[105.984, '105.984']], '6E=F': [[1.0713, '1.0713'], [0.98765, '0.98765']], '6J=F': [[0.0062035, '0.0062035']],
+    'BTC-USD': [[48462.3, '48,462.30']], 'LINK-USD': [[7.624, '7.6240']], 'XRP-USD': [[0.7807, '0.7807']], 'DOGE-USD': [[0.04759, '0.04759']], 'SHIB-USD': [[3.09e-6, '0.00000309']],
+    'XYZ:GOLD': [[3600.7, '3,600.70']], 'XYZ:SILVER': [[41.937, '41.937']], 'XYZ:NATGAS': [[2.9548, '2.9548']] };
+  const off = Object.entries(want).flatMap(([sym, l]) => l.filter(([p, t]) => fmtPrice(p, sym) !== t).map(([p, t]) => [sym, p, fmtPrice(p, sym), t]));
+  check('prices of every kind of market are written in its own steps', off.length === 0, JSON.stringify(off));
+  check('... a change like the price it is a change of', fmtPrice(-0.0007, priceDigits('EURUSD=X', 1.0678)) === '-0.0007' && fmtPrice(0, priceDigits('SPY', 740)) === '0.00' && fmtPrice(null, 'SPY') === '–' && fmtPrice(NaN) === '–' && fmtPrice(12.3456) === '12.35');
+  check('... and the tab\'s title too', tabTitle({ symbol: 'EURUSD=X', c: [1.07, 1.0681] }) === 'EURUSD=X 1.0681 · Meridian');
+  check('an indicator\'s values take the decimals their size needs', [0, 70, 1.2, 0.5, 0.05, 0.0012, -1.19e-9, 1e-15].map(valueDigits).join() === '2,2,2,3,4,5,11,12'); }
 done('smoke');
