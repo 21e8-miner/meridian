@@ -169,6 +169,12 @@ export async function availableTfs(symbol) {
   const src = (id) => (id === '15m' || id === '30m' ? '5m' : TF[id].base);
   return new Set(TFS.filter((t) => have.includes(src(t.id))).map((t) => t.id));
 }
+// Your own holdings, with a local server that has been given a sheet of them (portfolio.py): name -> { held, total, unpriced, saved } or { error }.
+// The shared page has none, and does not ask. Never waited for long: the Markets view must open without it.
+export async function portfolios() {
+  const be = await backend(); if (be.info()) return {};
+  try { return (await Promise.race([fetchJson('api/portfolios'), new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 8000))])).portfolios || {}; } catch { return {}; } // (a server from before this)
+}
 // Sector of each listed stock, for grouping: { sectors: [name], stocks: { SYM: index } }.
 let universePromise = null;
 export function stockSectors() {

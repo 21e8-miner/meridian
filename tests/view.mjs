@@ -7,7 +7,7 @@ import { check, done } from './fixture.mjs';
 
 const mode = process.argv[2];
 if (!mode) { // a page takes over the globals: one each
-  await Promise.all(['shared', 'futures', 'evening', 'saving', 'server'].map((m) => new Promise((end) => {
+  await Promise.all(['shared', 'futures', 'evening', 'saving', 'server', 'book'].map((m) => new Promise((end) => {
     execFile(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), m], (e, out, err) => { process.stdout.write(out); if (e) { process.exitCode = 1; if (!/FAIL/.test(out)) console.log(`FAIL ${m}: ${err}`); } end(); });
   })));
   console.log(process.exitCode ? 'view: FAILED' : 'view: all passed'); process.exit();
@@ -74,11 +74,31 @@ if (mode === 'shared') {
   const v = await markets('Futures (1)'); await later(2); const eve = v.tile('RTY=F');
   await later(ny(18, 0, 20) - now()); quote('IWM', 209.5, 200, now() - 1, 2); quote('IWM', 209.5, 200, now(), 2); await later(3); const first = v.tile('RTY=F'); await later(70);
   check('18:00: a tile starts the new day against the one just ended, and stays there when the figures are read again', eve === '+5.00%' && first === '-0.24%' && v.tile('RTY=F') === '-0.24%', [eve, first, v.tile('RTY=F'), v.note()].join(' | '));
-} else if (mode === 'saving') {
+} else if (mode === 'saving') { // (and the shared page never asks for a portfolio)
   Object.defineProperty(globalThis, 'navigator', { value: { connection: { saveData: true } }, configurable: true });
   site.symbols = [stock('AAA'), stock('BBB')]; for (const s of ['AAA', 'BBB']) site.rows[s] = row(s, ny(10, 30)); site.generated = ny(10, 34); startAt(ny(10, 40));
   const v = await markets('S&P 500 (2)'); await later(40);
-  check('a browser set to save data gets the last build\'s figures and opens no stream', v.tile('AAA') === '+1.00%' && sockets.length === 0, `${v.tile('AAA')}, ${sockets.length} sockets`);
+  check('a browser set to save data gets the last build\'s figures and opens no stream', v.tile('AAA') === '+1.00%' && sockets.length === 0 && !(globalThis.askedFor || []).some((u) => u.includes('portfolio')), `${v.tile('AAA')}, ${sockets.length} sockets`);
+} else if (mode === 'book') { // your own holdings, from the local server's reading of a sheet
+  document.documentElement.dataset.backend = 'server'; const files = globalThis.fetch, asked = [];
+  const sheet = (held, saved) => ({ held: held.map(([sym, value]) => ({ sym, name: sym, value })), total: 1000, unpriced: { n: 2, value: 50 }, saved });
+  let books = { Mine: sheet([['AAA', 600], ['BBB', 300], ['GONE', 50]], ny(9, 0)), Lost: { error: 'No such file or directory' } };
+  globalThis.fetch = async (url) => {
+    const u = String(url); asked.push(u); if (u.startsWith('api/health')) return reply({ ok: true }); if (u.startsWith('api/portfolios')) return books ? reply({ portfolios: books }) : files('none');
+    if (!u.startsWith('/api/batch')) return files(url);
+    const bars = (s) => { const c = closes(S[s], days); return { symbol: s, tf: '1d', t: days, o: c, h: c, l: c, c, v: c.map(() => 1e6), meta: { type: 'EQUITY', name: s, tz: 'America/New_York', currency: 'USD' }, fetched: Math.floor(now()) - 20 }; };
+    const syms = new URL(u, 'http://x').searchParams.get('symbols').split(','); return reply({ bars: Object.fromEntries(syms.filter((s) => S[s]).map((s) => [s, bars(s)])), errors: {} });
+  };
+  startAt(ny(10, 40)); const v = await markets('Portfolio: Mine'); await later(2);
+  check('a portfolio is a list of its own: tiles as large as the positions, its change by value, and what has no price said', v.tile('AAA') === '+1.00%' && v.share('AAA') > 1.9 * v.share('BBB') && v.stat() === 'Portfolio · 1D+1.00%by value, 90% of it counted'
+    && / 3 without a price here .*10\.0% of the value/.test(v.note()) && /\$600 held · 60\.00% of the portfolio/.test(v.tip('AAA')), [v.tile('AAA'), v.share('AAA') / v.share('BBB'), v.stat(), v.note(), v.tip('AAA')].join(' | '));
+  push(); await later(3); check('... and it moves with live prices', v.tile('AAA') === '+4.00%' && v.stat().startsWith('Portfolio · 1D+1.92%'), v.stat());
+  books = { Mine: sheet([['AAA', 100], ['CCC', 850]], ny(10, 41)) }; await later(620);
+  check('a sheet that has been saved again is read again', v.tile('BBB') === 'no tile' && v.share('CCC') > v.share('AAA') && / 2 without a price/.test(v.note()), `${v.tile('BBB')} ${v.note()}`);
+  books = null; await later(620); check('... and the last reading stays when the server does not answer', v.share('CCC') > v.share('AAA') && / 2 without/.test(v.note()), v.note());
+  books = { Lost: { error: 'No such file or directory' } }; const w = await markets('Portfolio: Lost'); check('a sheet that is not there is said to be', /cannot be read: No such file/.test(w.text()), w.text().slice(-200));
+  books = { Lost: { error: 'macOS has not let Meridian open it yet', wait: true } }; await w.pick('Portfolio: Lost'); await later(1); const asks = w.text(); books = { Lost: sheet([['AAA', 950]], ny(9, 0)) }; await later(12);
+  check('one that macOS is still asking about says so, and opens by itself once it may', /not let Meridian open it/.test(asks) && w.tile('AAA') !== 'no tile', [asks.slice(-90), w.tile('AAA')].join(' | '));
 } else { // with a server: bars come through the page's own cache, minutes after they were read
   document.documentElement.dataset.backend = 'server'; const files = globalThis.fetch;
   globalThis.fetch = async (url) => {

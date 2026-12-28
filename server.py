@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 import metrics as M
 import official
+import portfolio
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ROOT, "web")
@@ -1691,7 +1692,7 @@ class Handler(SimpleHTTPRequestHandler):
         self._code = code
         super().send_response(code, message)
 
-    ROUTES = {"/api/bars": "bars", "/api/batch": "batch", "/api/search": "search", "/api/health": "health", "/metrics": "metrics"}
+    ROUTES = {"/api/bars": "bars", "/api/batch": "batch", "/api/search": "search", "/api/health": "health", "/api/portfolios": "portfolios", "/metrics": "metrics"}
 
     def _json(self, obj, code=200):
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -1724,6 +1725,9 @@ class Handler(SimpleHTTPRequestHandler):
         if not u.path.startswith("/api/"):
             return super().do_GET()
         qs = urllib.parse.parse_qs(u.query)
+        # (the holdings are for this computer's own pages: a site that points its name at 127.0.0.1 gets nothing)
+        if u.path == "/api/portfolios" and (self.headers.get("Host") or "").rsplit(":", 1)[0] not in ("127.0.0.1", "localhost", "[::1]"):
+            return self._json({"error": "not found"}, 404)
         try:
             obj, code = self._answer(u.path, lambda k, d="": (qs.get(k) or [d])[0])
         except Exception as e:
@@ -1765,6 +1769,8 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/search":
             q = g("q").strip()
             return {"results": search(q) if q else []}, 200
+        if path == "/api/portfolios":
+            return {"portfolios": portfolio.portfolios()}, 200
         if path == "/api/health":
             return {"ok": True, "cached": len(_mem)}, 200
         return {"error": "not found"}, 404

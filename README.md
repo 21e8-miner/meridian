@@ -45,6 +45,7 @@ npm test
 | `tests/test_build.py` | the shared-site build: when each market's members are due, which series are read again and which carried over |
 | `tests/tape.mjs` | one-minute bars made from pushed trades: growing them onto a polled or published series, what a poll replaces, volumes from the day's total |
 | `tests/test_official.py` | a stock's intraday bars held against its official days: running totals in place of a minute's volume, the first bar's open, short days, what is left alone |
+| `tests/test_portfolio.py` | your own holdings from a Numbers sheet: the file format, share classes, what has no ticker, a sheet saved again, half saved or missing, and that the server gives them to this computer's own pages only |
 
 ## What is in it
 
@@ -333,6 +334,20 @@ jump. The newest 290 or so bars of such a coin are therefore read whole from its
 watchlist rows, the Markets view, scans, alerts and backtests alike, and a paper bot's from its first day
 on. Older bars are still Yahoo's; a backtest that reaches back to them says so. While the exchange does
 not answer, rule alerts, bots and scans leave the coin alone instead of judging it by one figure.
+
+### Your own portfolio in the Markets view (local app only)
+
+Put a file `portfolios.local.json` beside `server.py`, naming one or more Apple Numbers sheets:
+
+    {"My book": "~/Documents/Book.numbers"}
+
+Each becomes a list, "Portfolio: My book". The sheet needs a heading row with Symbol (or Symbol/CUSIP, Ticker) and
+Market Value; Name and Security Type are used if they are there. Tiles are as large as the positions, and a figure
+"Portfolio" gives the change by value of what is held now (not what was earned: trades, dividends and interest are not in it).
+Bonds and private holdings have no price here; the note says how many there are and what share of the value.
+The sheet is read where it lies, and again after you save it. It is never copied or published: git ignores the settings
+file, the server answers only pages on this computer, and the shared page has no such list. Prices are asked for by
+ticker, as for any list, so the data providers see the tickers, never the amounts.
 
 ### The Markets view, live
 

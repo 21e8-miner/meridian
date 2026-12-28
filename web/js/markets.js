@@ -4,7 +4,7 @@
 // arrive in one small file (data/pack.json, written by tools/snapshot.py: pack_row); with a server
 // they are cut from ordinary daily bars (packFromBars - the same thing, kept in step by tests).
 import { h, clear, morph, store, bus, fmtPrice, fmtPct, fmtDate, clamp, srcName, prevClose } from './util.js';
-import { backend, getBatch, universes, stockSectors } from './data.js';
+import { backend, getBatch, universes, stockSectors, portfolios } from './data.js';
 import { api } from './api.js';
 import { Board, Held, mayStream } from './board.js';
 import { coinFuture } from './static.js';
@@ -15,7 +15,7 @@ export const PERIODS = [['1D', '1 day'], ['1W', '1 week'], ['1M', '1 month'], ['
 // the change, in percent, at which a tile reaches full color
 const FULL = { '1D': 3, '1W': 6, '1M': 12, '3M': 20, '6M': 30, YTD: 40, '1Y': 50 };
 const PACK_DAYS = 375;
-const TYPE_GROUP = { ETF: 'ETFs', FUTURE: 'Futures', INDEX: 'Indexes', CURRENCY: 'Currencies', CRYPTOCURRENCY: 'Crypto', EQUITY: 'Other stocks' };
+const TYPE_GROUP = { ETF: 'ETFs', FUTURE: 'Futures', INDEX: 'Indexes', CURRENCY: 'Currencies', CRYPTOCURRENCY: 'Crypto', EQUITY: 'Other stocks', MUTUALFUND: 'Mutual funds', MONEYMARKET: 'Money market funds' };
 
 // ───────────────────────── pure parts (tests/markets.mjs) ─────────────────────────
 // Daily bars -> the last year of closes, plus the average value traded a day over the 20 bars
@@ -112,10 +112,11 @@ export function markOld(rows) {
   const saw = (r) => Math.min(own(r) ? r.f - READ_TOGETHER : Infinity, r.q ? r.q.asof : Infinity);
   for (const r of rows) { r.cal = calendarOf(r); if (!(r.s.t <= newest.get(r.cal))) newest.set(r.cal, r.s.t); }
   for (const r of rows) if (r.s.t === newest.get(r.cal) && saw(r) > 0 && !(saw(r) >= read.get(r.cal))) read.set(r.cal, saw(r)); // the earliest read that saw the newest bar
+  const session = newest.get('stock|US'); // a mutual fund has one price a day, out in the evening: until then its newest change is the day before's
   let n = 0;
   for (const r of rows) {
     r.stopped = r.s.t < newest.get(r.cal) - STOPPED_DAYS * 86400;
-    r.old = r.stopped || (r.s.t < newest.get(r.cal) && !(r.f >= read.get(r.cal)));
+    r.old = r.stopped || (r.type === 'MUTUALFUND' && r.s.t < session) || (r.s.t < newest.get(r.cal) && !(r.f >= read.get(r.cal)));
     if (r.old) n++;
   }
   return n;
@@ -142,6 +143,13 @@ export function sourceNote(rows, { now, shared = false, built = 0, behind = 0, p
   if (behind) s += ` ${behind} ${behind === 1 ? 'symbol has' : 'symbols have'} no bar for the newest session yet: gray on the 1-day view.`;
   if (shared && partial) s += ' Part of this list is on a second data site that could not be read just now; its symbols appear when it answers.';
   return s;
+}
+// A portfolio's change over a period with what it holds now: its worth against the worth of the same shares at the
+// start. Holdings without a figure (no price, too short a history) are left out; `part` is the share of `total` counted.
+export function weighted(rows, of, total) {
+  let now = 0, then = 0;
+  for (const r of rows) { const x = of(r); if (r.worth && x === x && x > -100) { now += r.worth; then += r.worth / (1 + x / 100); } }
+  return { chg: then > 0 ? (now / then - 1) * 100 : NaN, part: total > 0 ? now / total : 0 };
 }
 /**
  * Squarified treemap (Bruls, Huizing, van Wijk): lays items out in a rectangle with areas in
@@ -180,6 +188,12 @@ const lum = ([r, g, b]) => { const f = (v) => { v /= 255; return v <= 0.03928 ? 
 // ───────────────────────── the view ─────────────────────────
 let root, cfg, lists = {}, rows = [], bySym = new Map(), loadedFor = null, loadSeq = 0, focus = null, timer = null, shared = false, built = 0, behind = 0;
 const persist = () => store.set('mk.cfg', cfg);
+// Your own holdings (the local app only): the list's name in the menu -> what the sheet says
+const OWN = 'Portfolio: ';
+let books = {};
+const book = () => books[cfg.list] || null;
+const sizing = () => (book() ? cfg.own || 'pos' : cfg.size); // (a portfolio has a third way, and remembers its own choice)
+const setBooks = (all) => { books = Object.fromEntries(Object.entries(all).map(([k, v]) => [OWN + k, v])); return Object.fromEntries(Object.entries(books).map(([k, v]) => [k, (v.held || []).map((x) => x.sym)])); };
 const money = (v) => (v >= 1e9 ? `$${(v / 1e9).toFixed(1)}B` : v >= 1e6 ? `$${(v / 1e6).toFixed(0)}M` : `$${Math.round(v / 1e3)}K`);
 // Group by sector; a list that mixes markets groups the foreign ones by their index instead, so
 // Japan's banks and America's are not one tile group
@@ -202,12 +216,14 @@ function follow() {
   if (on === followed) return;
   followed = on;
   if (!board) board = new Board(take);
-  board.follow(on ? [...on].sort((a, b) => (b.s.dv || 0) - (a.s.dv || 0)) : []); // the largest tiles are heard first
+  board.follow(on ? [...on].sort((a, b) => (book() ? b.worth - a.worth : 0) || (b.s.dv || 0) - (a.s.dv || 0)) : []); // the largest tiles are heard first
 }
 
 let builtKey = null, partial = false;
 async function load() {
-  const my = ++loadSeq, syms = lists[cfg.list] || [], be = await backend(), ix = be.info();
+  const my = ++loadSeq, be = await backend(), ix = be.info();
+  if (book()) { const all = await portfolios(); if (my !== loadSeq) return; if (all[cfg.list.slice(OWN.length)]) Object.assign(lists, setBooks(all)); } // (the sheet may have been saved since; if the server does not answer, the last reading stays)
+  const syms = lists[cfg.list] || [], mine = new Map(((book() || {}).held || []).map((x) => [x.sym, x]));
   let stamp = 0, nextKey = null;
   const { sectors, stocks } = await stockSectors();
   const out = [], add = (r) => { r.s = stats(r.p); out.push(r); };
@@ -228,10 +244,11 @@ async function load() {
     stamp = Date.now() / 1000;
     for (const sym of syms) {
       const b = bars.get(sym); if (!b || b.t.length < 2) continue;
-      add({ sym, name: b.meta.name || sym, type: b.meta.type, exch: b.meta.exchange || '', sector: stocks[sym] != null ? sectors[stocks[sym]] : null, f: b.fetched || stamp, p: packFromBars(b) });
+      add({ sym, name: b.meta.name || sym, type: b.meta.type, exch: b.meta.exchange || '', sector: stocks[sym] != null ? sectors[stocks[sym]] : null, f: b.fetched || stamp, p: packFromBars(b), worth: mine.has(sym) ? mine.get(sym).value : 0 });
     }
   }
   if (my !== loadSeq) return; // a newer request owns the view; this one must leave no trace
+  if ((book() || {}).wait) setTimeout(() => { if (my === loadSeq && showing()) load().catch(() => {}); }, 5000); // (until you have answered macOS)
   const again = loadedFor === cfg.list && rows.length > 0 && out.length > 0;
   built = stamp; builtKey = nextKey;
   for (const r of out) held.onto(r);
@@ -254,7 +271,13 @@ async function finer(my) {
   if ((await Promise.all(rows.filter((r) => isCoin(r) && !r.own).map(own))).includes(true)) repaint();
 }
 
-const noteText = () => sourceNote(rows, { now: Date.now() / 1000, shared, built, behind, partial });
+const noteText = () => sourceNote(rows, { now: Date.now() / 1000, shared, built, behind, partial }) + bookNote();
+// What of a portfolio the view cannot show, and how old its sheet is
+function bookNote() {
+  const b = book(); if (!b || !b.held) return '';
+  const got = new Set(rows.map((r) => r.sym)), lost = b.held.filter((x) => !got.has(x.sym)), n = b.unpriced.n + lost.length, v = b.unpriced.value + lost.reduce((s, x) => s + x.value, 0);
+  return ` Holdings as saved ${new Date(b.saved * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.${n ? ` ${n} without a price here (bonds, private holdings, delisted), ${(v / b.total * 100).toFixed(1)}% of the value.` : ''}`;
+}
 
 function theme() {
   const cs = getComputedStyle(document.documentElement), v = (k) => cs.getPropertyValue(k).trim(), light = document.documentElement.dataset.theme === 'light';
@@ -273,8 +296,9 @@ function summarize() {
   return { br: breadth(rows, cfg.period, val), gstats, top: pool.slice(0, k), low: pool.slice(-k).reverse() };
 }
 function statsBlock({ br }) {
-  const per = cfg.period, tile = (label, value, sub, cls) => h('div', { class: 'stat' }, h('small', null, label), h('b', { class: cls || '' }, value), sub ? h('span', { class: 'muted' }, sub) : null);
+  const per = cfg.period, own = book() ? weighted(rows, val, book().total) : null, tile = (label, value, sub, cls) => h('div', { class: 'stat' }, h('small', null, label), h('b', { class: cls || '' }, value), sub ? h('span', { class: 'muted' }, sub) : null);
   return h('div', { class: 'stats' },
+    own ? tile(`Portfolio · ${per}`, fmtPct(own.chg), per === '1D' ? `by value, ${pc(own.part * 100)} of it counted` : `today's holdings, ${pc(own.part * 100)} counted`, own.chg >= 0 ? 'up' : 'dn') : null,
     tile(`Advancing · ${per}`, br.n ? `${br.up} of ${br.n}` : '–', br.n ? `${pc((br.up / br.n) * 100)} up, ${br.down} down` : ''),
     tile(`Median change · ${per}`, fmtPct(br.median), '', br.median >= 0 ? 'up' : 'dn'),
     tile('Above 50-day average', pc(br.above50), 'of those with 50 days of history'),
@@ -337,6 +361,7 @@ function fillTip() {
     x === x ? h('div', null, fmtPrice(r.s.last, r.sym) + (r.cur ? ' ' + (r.cur === 'GBp' ? 'pence' : r.cur) : ''), ' ', h('b', { class: x >= 0 ? 'up' : 'dn' }, fmtPct(x)), h('span', { class: 'muted' }, ` over ${PERIODS.find((p) => p[0] === cfg.period)[1]}`))
       : h('div', null, fmtPrice(r.s.last, r.sym), ' ', h('span', { class: 'muted' }, r.old ? `newest bar is ${fmtDate(r.s.t)}: ${r.stopped ? 'this series has stopped' : 'not read yet this session'}` : `no figure for ${PERIODS.find((p) => p[0] === cfg.period)[1]}`)),
     h('div', { class: 'muted' }, PERIODS.filter(([id]) => id !== cfg.period).map(([id]) => `${id} ${fmtPct(r.s.chg[id], 1)}`).join(' · ')),
+    ...(r.worth ? [h('div', null, `$${Math.round(r.worth).toLocaleString('en-US')} held · ${(r.worth / book().total * 100).toFixed(2)}% of the portfolio`)] : []),
     h('div', { class: 'muted' }, `${r.s.dv ? `${money(r.s.dv)} a day` : 'no dollar-volume figure'} · ${r.s.atHigh ? '52-week closing high' : r.s.atLow ? '52-week closing low' : r.s.fromHigh === r.s.fromHigh ? `${fmtPct(r.s.fromHigh, 1)} from 52-week high` : 'under a year of history'} · ${r.q && (r.q.est || r.q.asof > r.f) ? (r.q.est ? `estimate via ${srcName(r.q.est)}, ` : 'price of ') + clock(r.q.at, now, true) : `read ${clock(r.f, now)}`}`));
 }
 
@@ -349,16 +374,16 @@ function draw() {
   head.append(h('h2', null, 'Markets'),
     h('select', { title: 'Which list to show', onchange: (e) => { cfg.list = e.target.value; focus = null; persist(); draw(); follow(); load(); } }, Object.keys(lists).map((k) => h('option', { value: k, selected: k === cfg.list }, k))),
     h('div', { class: 'seg', role: 'group', 'aria-label': 'Period' }, PERIODS.map(([id, name]) => h('button', { class: id === per ? 'on' : '', title: `Change over ${name}`, onclick: () => { cfg.period = id; persist(); draw(); } }, id))),
-    h('label', { class: 'mk-size', title: 'Tile area. Dollar volume is the average value traded per day over the last 20 sessions.' }, 'Size by',
-      h('select', { onchange: (e) => { cfg.size = e.target.value; persist(); draw(); } }, [['dv', 'Dollar volume'], ['eq', 'Equal']].map(([v, l]) => h('option', { value: v, selected: cfg.size === v }, l)))),
+    h('label', { class: 'mk-size', title: `Tile area. ${book() ? 'Position is what you hold of it, as the sheet has it. ' : ''}Dollar volume is the average value traded per day over the last 20 sessions.` }, 'Size by',
+      h('select', { onchange: (e) => { cfg[book() ? 'own' : 'size'] = e.target.value; persist(); draw(); } }, [...(book() ? [['pos', 'Position']] : []), ['dv', 'Dollar volume'], ['eq', 'Equal']].map(([v, l]) => h('option', { value: v, selected: sizing() === v }, l)))),
     h('span', { class: 'mk-note muted' }, loadedFor === cfg.list ? noteText() : 'Loading…'));
   if (loadedFor !== cfg.list) return;
-  if (!rows.length) { body.append(h('div', { class: 'empty' }, 'No data for this list.')); return; }
+  if (!rows.length) { body.append(h('div', { class: 'empty' }, (book() || {}).error ? `This portfolio's sheet cannot be read: ${book().error}.` : 'No data for this list.')); return; }
 
   const view = summarize(), full = FULL[per];
   const map = h('div', { class: 'hmap', role: 'img', 'aria-label': `Heat map of ${rows.length} symbols colored by change over ${perName}; the same figures are in the tables below.` }), tip = h('div', { class: 'hmap-tip', hidden: true });
   const legend = h('div', { class: 'hmap-legend' }, h('span', null, `−${full}%`), h('i', { style: { background: `linear-gradient(90deg, ${css(th.down)}, ${css(th.mid)}, ${css(th.up)})` } }), h('span', null, `+${full}%`),
-    h('span', { class: 'muted' }, `color = change over ${perName} · area = ${cfg.size === 'dv' ? 'dollars traded a day (20-day average)' : 'equal'}${focus ? '' : ' · click a tile to open its chart'}`),
+    h('span', { class: 'muted' }, `color = change over ${perName} · area = ${{ pos: 'what you hold of it', dv: 'dollars traded a day (20-day average)', eq: 'equal' }[sizing()]}${focus ? '' : ' · click a tile to open its chart'}`),
     focus ? h('button', { class: 'ghost', onclick: () => { focus = null; draw(); } }, `Showing ${focus} only · show all`) : null);
   const lay = () => {
     clear(map); tiles = []; labels = new Map();
@@ -367,9 +392,10 @@ function draw() {
     // symbols with no dollar-volume figure (indexes, futures, currencies) take the typical size
     // the smallest tile: a share of the whole, and at least a twentieth of an average one, so a short
     // list shows every symbol even beside a giant
-    const count = shown.reduce((q, g) => q + g.list.length, 0), sum = shown.reduce((s, g) => s + g.list.reduce((q, r) => q + (r.s.dv || 0), 0), 0), floor = Math.max(sum * 0.0004, sum / Math.max(1, count * 20));
-    const typical = median(shown.flatMap((g) => g.list.map((r) => r.s.dv || NaN))) || 1;
-    const size = (r) => (cfg.size === 'eq' ? 1 : Math.max(r.s.dv || typical, floor, 1));
+    const by = sizing(), big = (r) => (by === 'pos' ? r.worth : r.s.dv);
+    const count = shown.reduce((q, g) => q + g.list.length, 0), sum = shown.reduce((s, g) => s + g.list.reduce((q, r) => q + (big(r) || 0), 0), 0), floor = Math.max(sum * 0.0004, sum / Math.max(1, count * 20));
+    const typical = median(shown.flatMap((g) => g.list.map((r) => big(r) || NaN))) || 1;
+    const size = (r) => (by === 'eq' ? 1 : Math.max(big(r) || (by === 'pos' ? 0 : typical), floor, 1));
     const boxes = treemap(shown.map((g) => ({ g, v: g.list.reduce((s, r) => s + size(r), 0) })), 0, 0, W, H);
     for (const bx of boxes) {
       const g = bx.item.g, label = shown.length > 1 && bx.w > 70 && bx.h > 46, top = label ? 15 : 0;
@@ -414,7 +440,7 @@ export async function mount(el) {
   const be = await backend();
   shared = !!be.info();
   const uni = await universes(), wls = Object.fromEntries(Object.entries(api.watchlists()).map(([k, v]) => ['Watchlist: ' + k, v]));
-  lists = { ...uni, ...wls };
+  lists = { ...setBooks(await portfolios()), ...uni, ...wls };
   // start on the S&P 500: it groups by sector and loads quickly
   const names = Object.keys(lists);
   if (!lists[cfg.list]) cfg.list = names.find((k) => k.startsWith('S&P 500')) || names.find((k) => k.startsWith('Large caps')) || names[0];
@@ -429,7 +455,7 @@ export async function mount(el) {
   await load().catch((e) => { clear(root.querySelector('.mk-body')).append(h('div', { class: 'empty' }, 'Markets could not load: ' + e.message)); });
   // the shared snapshot is rebuilt every few minutes and costs one small request to check;
   // with a server each refresh is a request per symbol, so it is left at five minutes
-  timer = setInterval(refresh, shared ? 60000 : 300000);
+  timer = setInterval(() => { if (shared || Date.now() / 1000 - built > Math.max(290, rows.length / 2)) refresh(); }, shared ? 60000 : 300000); // (1,200 holdings: every ten)
   setInterval(writeNote, 60000);
 }
 function refresh() {

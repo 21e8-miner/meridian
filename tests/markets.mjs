@@ -1,6 +1,6 @@
 // node tests/markets.mjs — the Markets view's arithmetic: period changes by calendar, breadth,
 // the treemap layout and tile colors. (Pack parity with tools/snapshot.py is in tests/parity.mjs.)
-import { stats, monthsBack, median, breadth, treemap, tileRgb, packFromBars, decodePack, calendarOf, markOld, tileName } from '../web/js/markets.js';
+import { stats, monthsBack, median, breadth, treemap, tileRgb, packFromBars, decodePack, calendarOf, markOld, tileName, weighted } from '../web/js/markets.js';
 import { seasonTable } from '../web/js/seasonality.js';
 import { prevClose } from '../web/js/util.js';
 import { dailyBars, check, done } from './fixture.mjs';
@@ -108,5 +108,13 @@ check('a tile says the symbol as people know it', ['HYPE32196-USD', 'SN51-USD', 
   check('... from the summary file as well', one(decodePack({ d0: t[0] / D, dd: [1, 4], c: b.c, dv: 0, f: 7, pv: 3.125 })) === '-4.29' && one(decodePack({ d0: t[0] / D, dd: [1, 4], c: b.c, dv: 0, f: 7 })) === '-13.15');
   const later = { ...b, t: [...t, day(2026, 12, 29)], c: [...b.c, 3.01] };
   check('... and the next day against the bar before, as always', prevClose(later) === 2.991 && !('prev' in packFromBars({ ...later, v: [9, 9, 9, 9] })));
+}
+{ // in the afternoon: a fund's price of the day is not out yet, however lately it was asked for
+  const D = 86400, r = (sym, type, t) => ({ sym, type, exch: type === 'MUTUALFUND' ? 'Nasdaq' : 'NYSE', f: 100 * D, s: { t } }), day = (t) => { const x = [r('SPY', 'ETF', 100 * D), r('FUND', 'MUTUALFUND', t), r('CASH', 'MONEYMARKET', 98 * D)]; markOld(x); return x.filter((y) => y.old).map((y) => y.sym).join(); };
+  check('a mutual fund without a price for the session is left out of the day, and back once it has one', day(99 * D) === 'FUND' && day(100 * D) === '', [day(99 * D), day(100 * D)]);
+}
+{ // 600 of one that rose 20%, 300 of one that fell 25%, 100 sold short that fell 50%, 50 without a figure, of 1000 in all
+  const w = weighted([[600, 20], [300, -25], [-100, -50], [50, NaN], [0, 900]].map(([worth, x]) => ({ worth, x })), (r) => r.x, 1000);
+  check('a portfolio\'s change is what its shares are worth against what the same shares were, short ones too', Math.abs(w.chg - (800 / 700 - 1) * 100) < 1e-9 && w.part === 0.8 && Number.isNaN(weighted([], () => 1, 0).chg), JSON.stringify(w));
 }
 done('markets');

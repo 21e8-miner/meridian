@@ -77,7 +77,9 @@ export function quote(id, price, prev, at = now() - 1, hours = 1) {
 export const site = { generated: 0, symbols: [], live: {}, rows: {}, files: {}, candles: {} }; // candles: pair -> Coinbase's rows
 export const reply = (v) => ({ ok: true, status: 200, json: async () => structuredClone(v), arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(v)).buffer });
 const missing = { ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
+globalThis.askedFor = [];
 globalThis.fetch = async (url) => {
+  askedFor.push(String(url));
   const cb = /^https:\/\/api\.exchange\.coinbase\.com\/products\/([^/]+)\/candles/.exec(String(url)); if (cb) return site.candles[cb[1]] ? reply(site.candles[cb[1]]) : missing;
   const p = String(url).split('?')[0], names = site.symbols.map((s) => s.symbol), series = /^data\/(\w+\/.+)\.json\.gz$/.exec(p);
   if (p === 'universe.json') return reply({ sectors: [], stocks: {}, families: {} });
@@ -97,6 +99,7 @@ export async function markets(list, watchlists = {}) {
   const tile = (sym) => root.querySelectorAll('.tile').find((x) => x.dataset.sym === sym);
   return {
     tile: (sym) => { const t = tile(sym), pct = t && t.querySelector('span'); return t ? (pct && pct.textContent) || 'gray' : 'no tile'; },
+    share: (sym) => { const t = tile(sym); return t ? parseFloat(t.style.width) * parseFloat(t.style.height) : 0; }, stat: () => root.querySelector('.stat').textContent, text: () => root.textContent,
     note: () => root.querySelector('.mk-note').textContent,
     tip: (sym) => { const map = root.querySelector('.hmap'); map.fire('mousemove', { target: tile(sym), clientX: 5, clientY: 5 }); const s = root.querySelector('.hmap-tip').textContent; map.fire('mouseleave'); return s; },
     pick: async (name) => { root.querySelector('select').fire('change', { target: { value: name } }); await turns(12); },
