@@ -58,7 +58,7 @@ export function markets(maxAge = 3600000) {
     for (const x of j.order_book_details || []) {
       if (x.status !== 'active') continue;
       const name = String(x.symbol).toUpperCase();
-      by.set(name, { id: x.market_id, name, last: Number(x.last_trade_price) || 0, turnover: Number(x.daily_quote_token_volume) || 0, group: GROUPS[x.strategy_index] || ORDER[ORDER.length - 1] });
+      by.set(name, { id: x.market_id, name, last: Number(x.last_trade_price) || 0, turnover: Number(x.daily_quote_token_volume) || 0, mark: Number(x.mark_price) || 0, index: Number(x.index_price) || 0, group: GROUPS[x.strategy_index] || ORDER[ORDER.length - 1] });
     }
     if (!by.size) throw new Error('Lighter listed no markets');
     return (held = { at: io.now(), by });
@@ -82,6 +82,30 @@ export async function search(q) {
   const rank = (m) => (m.name === name ? 0 : m.name.startsWith(name) ? 1 : 2);
   return hits.sort((a, b) => rank(a) - rank(b) || b.turnover - a.turnover).slice(0, typed ? 8 : 2)
     .map((m) => ({ symbol: 'LIGHTER:' + m.name, name: `${m.name} perpetual · live 24/7`, type: 'Perp', exch: 'Lighter' }));
+}
+
+// ── funding (the Arbitrage view) ──
+// What longs pay shorts in every market now, on Lighter and on the exchanges it follows, in one request:
+// Map(name -> { lighter, binance, … }), each a fraction per 8 hours (+: longs pay).
+let rates = null;
+export async function fundingNow(maxAge = 60000) {
+  if (rates && io.now() - rates.at < maxAge) return rates.by;
+  const j = await ask('funding-rates'), by = new Map();
+  for (const x of j.funding_rates || []) { const k = String(x.symbol).toUpperCase(), r = Number(x.rate); if (r === r) by.set(k, { ...(by.get(k) || {}), [String(x.exchange).toLowerCase()]: r }); }
+  rates = { at: io.now(), by };
+  return by;
+}
+// One market's hourly funding over the last eight days, oldest first: [{ t, r: percent an hour, +: longs paid }].
+const paid = new Map();
+export async function fundingHistory(symbol, { maxAge = 600000, cap = SCAN_PACE, stop } = {}) {
+  const name = nameOf(symbol), k = paid.get(name);
+  if (k && io.now() - k.at < maxAge) return k.rows;
+  const m = (await markets()).by.get(name);
+  if (!m) throw new Error(`${name} is not a market on Lighter`);
+  const now = Math.floor(io.now() / 1000), j = await ask(`fundings?market_id=${m.id}&resolution=1h&start_timestamp=${now - 8 * 86400}&end_timestamp=${now}&count_back=200`, { cap, stop });
+  const rows = (j.fundings || []).map((x) => ({ t: Number(x.timestamp), r: (x.direction === 'short' ? -1 : 1) * Math.abs(Number(x.rate)) })).filter((x) => x.t > 0 && x.r === x.r).sort((a, b) => a.t - b.t);
+  paid.set(name, { at: io.now(), rows });
+  return rows;
 }
 
 // ── the bars ──

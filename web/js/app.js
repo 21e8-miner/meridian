@@ -501,7 +501,7 @@ async function importWorkspace(e) {
 const mounted = {};
 const loaders = {
   markets: () => import('./markets.js'), scanner: () => import('./scanner.js'), strategy: () => import('./backtest.js'), alerts: () => Promise.resolve(alerts),
-  studio: () => import('./studio.js'), lab: () => import('./lab.js'), seasonality: () => import('./seasonality.js'),
+  studio: () => import('./studio.js'), lab: () => import('./lab.js'), seasonality: () => import('./seasonality.js'), arb: () => import('./arb.js'),
 };
 async function goto(view) {
   state.view = view;
@@ -519,7 +519,7 @@ async function goto(view) {
 // ───────────────────────── links ─────────────────────────
 // The address always names what is on screen (#/chart/NQ=F/5m, #/markets), so it can be copied
 // and opened by someone else. Layouts, drawings and indicators stay in each browser.
-const VIEWS = ['chart', 'markets', 'scanner', 'strategy', 'alerts', 'studio', 'lab', 'seasonality'];
+const VIEWS = ['chart', 'markets', 'scanner', 'strategy', 'alerts', 'studio', 'lab', 'seasonality', 'arb'];
 function readHash() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
   if (!parts.length || !VIEWS.includes(parts[0])) return null;
